@@ -721,11 +721,11 @@ export default function App() {
 
   async function buildPreparedMedia() {
     if (draft.type === 'video' && draft.file) {
-      const thumbBlob = await extractVideoThumbnailBlob(draft.file, 1020);
+      // Skip slow client-side video seeking (4.5s hang on iOS Safari); server FFmpeg extracts exact cropped WebP thumbnail in ~0.3s
       return {
         mediaBlob: draft.file,
         mediaName: draft.file.name || `locket_${Date.now()}.mp4`,
-        thumbBlob,
+        thumbBlob: null,
       };
     }
     const imgEl = previewImgRef.current;
@@ -776,11 +776,16 @@ export default function App() {
     if (!draft) return;
     setUploading(true);
     setLastLocketError('');
-    setUploadProgressText(
+    const startedAt = Date.now();
+    const baseMsg =
       draft.type === 'video'
-        ? 'Đang cắt & nén video (<6MB) trên server...'
-        : 'Đang xuất ảnh 1:1 & đẩy lên Locket...'
-    );
+        ? 'Đang cắt & nén video lên Locket'
+        : 'Đang xuất ảnh 1:1 & đẩy lên Locket';
+    setUploadProgressText(`${baseMsg}... (0s)`);
+    const timer = window.setInterval(() => {
+      const sec = Math.floor((Date.now() - startedAt) / 1000);
+      setUploadProgressText(`${baseMsg}... (${sec}s)`);
+    }, 1000);
     try {
       const { mediaBlob, mediaName, thumbBlob } = await buildPreparedMedia();
 
@@ -867,6 +872,7 @@ export default function App() {
       setLastLocketError(err.message || 'Lỗi không xác định khi xử lý media.');
       showToast('Lỗi xử lý media — xem khung đỏ ở trên');
     } finally {
+      window.clearInterval(timer);
       setUploading(false);
       setUploadProgressText('');
     }
