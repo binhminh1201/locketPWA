@@ -172,6 +172,7 @@ body,
   border-radius: calc(var(--squircle) + 3px);
   background: var(--theme-ring);
   box-shadow: 0 20px 54px var(--theme-glow), 0 12px 30px rgba(0, 0, 0, 0.8);
+  transition: transform 0.35s cubic-bezier(0.22, 1, 0.36, 1), box-shadow 0.35s ease;
 }
 
 .squircle-frame {
@@ -181,6 +182,139 @@ body,
   border-radius: var(--squircle);
   overflow: hidden;
   background: #0c0c10;
+}
+
+.squircle-frame.draggable {
+  touch-action: none;
+  cursor: grab;
+  user-select: none;
+}
+
+.squircle-frame.draggable.is-dragging {
+  cursor: grabbing;
+}
+
+.fit-backdrop {
+  position: absolute;
+  inset: -16px;
+  width: calc(100% + 32px);
+  height: calc(100% + 32px);
+  object-fit: cover;
+  filter: blur(22px) brightness(0.68);
+  transform: scale(1.08);
+  pointer-events: none;
+}
+
+.crop-grid {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 0.2s ease;
+  background-image:
+    linear-gradient(to right, rgba(255, 255, 255, 0.28) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(255, 255, 255, 0.28) 1px, transparent 1px);
+  background-size: 33.333% 33.333%;
+  z-index: 5;
+}
+
+.crop-grid.visible {
+  opacity: 1;
+}
+
+.shutter-flash {
+  position: absolute;
+  inset: 0;
+  background: #ffffff;
+  pointer-events: none;
+  z-index: 10;
+  animation: shutterFlash 0.26s ease-out forwards;
+}
+
+@keyframes shutterFlash {
+  0% { opacity: 0.92; }
+  100% { opacity: 0; }
+}
+
+.drag-hint-pill {
+  position: absolute;
+  top: 14px;
+  right: 16px;
+  padding: 5px 10px;
+  border-radius: 999px;
+  background: rgba(0, 0, 0, 0.56);
+  color: #e4e4ec;
+  font-size: 11px;
+  font-weight: 700;
+  backdrop-filter: blur(8px);
+  pointer-events: none;
+}
+
+/* === VIDEO TRIMMER TIMELINE === */
+.trimmer-box {
+  background: #0e0e13;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 16px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.trimmer-track {
+  position: relative;
+  height: 10px;
+  border-radius: 999px;
+  background: #252530;
+  overflow: hidden;
+}
+
+.trimmer-active {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  background: var(--theme-ring);
+  border-radius: 999px;
+}
+
+.trimmer-playhead {
+  position: absolute;
+  top: -2px;
+  bottom: -2px;
+  width: 3px;
+  background: #ffffff;
+  border-radius: 999px;
+  box-shadow: 0 0 6px rgba(255, 255, 255, 0.9);
+}
+
+/* === SILKY NATIVE ANIMATIONS & SKELETON === */
+.view-animate {
+  animation: viewPopIn 0.34s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@keyframes viewPopIn {
+  0% {
+    opacity: 0;
+    transform: translateY(14px) scale(0.985);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.skeleton-card {
+  width: 100%;
+  aspect-ratio: 1 / 1;
+  border-radius: var(--squircle);
+  background: linear-gradient(110deg, #14141a 25%, #22222d 45%, #14141a 65%);
+  background-size: 200% 100%;
+  animation: shimmer 1.3s linear infinite;
+}
+
+@keyframes shimmer {
+  0% { background-position: 200% 0; }
+  100% { background-position: -200% 0; }
 }
 
 .squircle-media {
@@ -708,10 +842,11 @@ body,
   inset: 0;
   z-index: 70;
   background: rgba(0, 0, 0, 0.72);
-  backdrop-filter: blur(8px);
+  backdrop-filter: blur(10px);
   display: flex;
   align-items: flex-end;
   justify-content: center;
+  animation: fadeIn 0.22s ease-out both;
 }
 
 .sheet-card {
@@ -727,6 +862,23 @@ body,
   display: flex;
   flex-direction: column;
   gap: 14px;
+  animation: sheetSlideUp 0.34s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@keyframes fadeIn {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes sheetSlideUp {
+  from {
+    transform: translateY(100%);
+    opacity: 0.6;
+  }
+  to {
+    transform: translateY(0);
+    opacity: 1;
+  }
 }
 
 .sheet-handle {

@@ -18,8 +18,13 @@ import {
   Link2,
   Lock,
   LogOut,
+  Maximize2,
+  Minimize2,
+  Move,
   Play,
   RefreshCw,
+  RotateCcw,
+  Scissors,
   Search,
   Send,
   Share2,
@@ -61,6 +66,32 @@ function loadLocketSession() {
 function saveLocketSession(session) {
   if (session) localStorage.setItem(LOCKET_BRIDGE_KEY, JSON.stringify(session));
   else localStorage.removeItem(LOCKET_BRIDGE_KEY);
+}
+
+function formatTimeSec(sec) {
+  const s = Math.max(0, Number(sec) || 0);
+  const mins = Math.floor(s / 60);
+  const rem = (s % 60).toFixed(1).padStart(4, '0');
+  return `${mins}:${rem}`;
+}
+
+function loadCachedFeed(uid) {
+  if (!uid) return [];
+  try {
+    const raw = localStorage.getItem(`locket_feed_cache_${uid}`);
+    return raw ? JSON.parse(raw) : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveCachedFeed(uid, list) {
+  if (!uid) return;
+  try {
+    localStorage.setItem(`locket_feed_cache_${uid}`, JSON.stringify(list.slice(0, 160)));
+  } catch {
+    // storage full
+  }
 }
 
 function formatRelativeTime(iso) {
@@ -161,7 +192,7 @@ export default function App() {
 
   // === FEED & FRIENDS DATA ===
   const [moments, setMoments] = useState([]);
-  const [lkFeed, setLkFeed] = useState([]);
+  const [lkFeed, setLkFeed] = useState(() => loadCachedFeed(loadLocketSession()?.localId));
   const [lkFeedLoading, setLkFeedLoading] = useState(false);
   const [lkSyncToken, setLkSyncToken] = useState('');
   const [lkHasMore, setLkHasMore] = useState(false);
@@ -183,12 +214,26 @@ export default function App() {
   const streamRef = useRef(null);
   const fileInputRef = useRef(null);
   const previewImgRef = useRef(null);
+  const previewVideoRef = useRef(null);
+  const frameBoxRef = useRef(null);
+  const dragStateRef = useRef(null);
 
   const [facingMode, setFacingMode] = useState('user');
   const [liveZoom, setLiveZoom] = useState(1);
+  const [shutterFlash, setShutterFlash] = useState(false);
   const [cameraError, setCameraError] = useState('');
   const [draft, setDraft] = useState(null); // { type: 'image'|'video', url, file? }
-  const [studioTab, setStudioTab] = useState('caption'); // 'caption' | 'filter' | 'color'
+  const [studioTab, setStudioTab] = useState('caption'); // 'caption' | 'frame' | 'color'
+
+  // Precision Crop / Pan / Fit & Video Trimmer State
+  const [panX, setPanX] = useState(0);
+  const [panY, setPanY] = useState(0);
+  const [fitMode, setFitMode] = useState('fill'); // 'fill' | 'fit'
+  const [isDraggingFrame, setIsDraggingFrame] = useState(false);
+  const [videoDuration, setVideoDuration] = useState(0);
+  const [trimStart, setTrimStart] = useState(0);
+  const [trimEnd, setTrimEnd] = useState(0);
+  const [videoCurTime, setVideoCurTime] = useState(0);
 
   // Native Locket Overlay Editor State
   const [overlayCategory, setOverlayCategory] = useState('custom');
@@ -428,23 +473,40 @@ export default function App() {
     }
   }
 
-  async function loadLocketFeed(explicitSession = null, { append = false } = {}) {
+  async function loadLocketFeed(
+    explicitSession = null,
+    { append = false, targetUid = 'all', pages = 3, friendUidsOverride = null } = {}
+  ) {
     const sess = explicitSession || (await ensureFreshLocketSession());
     if (!sess) return [];
     setLkFeedLoading(true);
     try {
+      const knownFriendUids = friendUidsOverride || lkFriends.map((f) => f.uid);
       const res = await api.locketFeed({
         idToken: sess.idToken,
         localId: sess.localId,
         appCheckToken: sess.appCheckToken || undefined,
         syncToken: append ? lkSyncToken : undefined,
-        lastFetch: append ? undefined : 1,
+        targetUid: targetUid && targetUid !== 'all' ? targetUid : undefined,
+        allFriendUids: knownFriendUids,
+        pages,
       });
       const incoming = res.moments || [];
       setLkFeed((prev) => {
-        if (!append) return incoming;
-        const seen = new Set(prev.map((x) => x.id));
-        return [...prev, ...incoming.filter((x) => !seen.has(x.id))];
+        const merged = (() => {
+          if (!append && targetUid === 'all') {
+            const seen = new Set(incoming.map((x) => x.id));
+            return [...incoming, ...prev.filter((x) => !seen.has(x.id))].sort(
+              (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+            );
+          }
+          const seen = new Set(prev.map((x) => x.id));
+          return [...prev, ...incoming.filter((x) => !seen.has(x.id))].sort(
+            (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+          );
+        })();
+        saveCachedFeed(sess.localId, merged);
+        return merged;
       });
       setLkSyncToken(res.syncToken || '');
       setLkHasMore(Boolean(res.hasMore));
@@ -460,9 +522,30 @@ export default function App() {
   async function syncLocketAll(explicitSession = null) {
     const sess = explicitSession || (await ensureFreshLocketSession());
     if (!sess) return;
-    const list = await loadLocketFeed(sess, { append: false });
+    const list = await loadLocketFeed(sess, { append: false, targetUid: 'all', pages: 3 });
     const discovered = [...new Set(list.map((m) => m.user).filter(Boolean))];
     await loadLocketFriends(sess, discovered);
+  }
+
+  async function handleSelectFriendDeepHistory(uid) {
+    setSelectedFriendUid(uid);
+    setFeedSource('locket');
+    setView('feed');
+    setShowFriendsSheet(false);
+    if (locketSession) {
+      const friendUids = lkFriends.map((f) => f.uid);
+      if (uid === 'all') {
+        loadLocketFeed(null, { append: false, targetUid: 'all', pages: 3, friendUidsOverride: friendUids });
+      } else {
+        showToast('Đang tải sâu lịch sử ảnh cũ...');
+        await loadLocketFeed(null, {
+          append: false,
+          targetUid: uid,
+          pages: 4,
+          friendUidsOverride: friendUids,
+        });
+      }
+    }
   }
 
   // === STUDIO ACTIONS ===
@@ -505,6 +588,8 @@ export default function App() {
       fileInputRef.current?.click();
       return;
     }
+    setShutterFlash(true);
+    setTimeout(() => setShutterFlash(false), 260);
     const canvas = document.createElement('canvas');
     const side = Math.min(video.videoWidth, video.videoHeight) / liveZoom;
     canvas.width = 1020;
@@ -519,6 +604,9 @@ export default function App() {
     ctx.drawImage(video, sx, sy, side, side, 0, 0, 1020, 1020);
     setDraft({ type: 'image', url: canvas.toDataURL('image/webp', 0.92), fromCamera: true });
     setZoom(1);
+    setPanX(0);
+    setPanY(0);
+    setFitMode('fill');
   }
 
   function handlePickGallery(e) {
@@ -528,6 +616,13 @@ export default function App() {
     const url = URL.createObjectURL(file);
     setDraft({ type: isVideo ? 'video' : 'image', url, file, fromCamera: false });
     setZoom(1);
+    setPanX(0);
+    setPanY(0);
+    setFitMode('fill');
+    setVideoDuration(0);
+    setTrimStart(0);
+    setTrimEnd(0);
+    setStudioTab(isVideo ? 'frame' : 'caption');
     setView('camera');
     e.target.value = '';
   }
@@ -538,7 +633,75 @@ export default function App() {
     setCaption('');
     setFilterId('none');
     setZoom(1);
+    setPanX(0);
+    setPanY(0);
+    setFitMode('fill');
+    setVideoDuration(0);
+    setTrimStart(0);
+    setTrimEnd(0);
     setIsPrivatePost(false);
+  }
+
+  function resetFraming() {
+    setZoom(1);
+    setPanX(0);
+    setPanY(0);
+    setFitMode('fill');
+  }
+
+  // Direct finger / mouse drag inside the 1:1 squircle to align crop region
+  function handleFramePointerDown(e) {
+    if (!draft) return;
+    if (e.target.closest('button, input')) return;
+    e.currentTarget.setPointerCapture?.(e.pointerId);
+    setIsDraggingFrame(true);
+    dragStateRef.current = {
+      startX: e.clientX,
+      startY: e.clientY,
+      origPanX: panX,
+      origPanY: panY,
+      boxSize: frameBoxRef.current?.clientWidth || 340,
+    };
+  }
+
+  function handleFramePointerMove(e) {
+    const st = dragStateRef.current;
+    if (!st) return;
+    const sensitivity = 2.1;
+    const dx = ((e.clientX - st.startX) / st.boxSize) * sensitivity;
+    const dy = ((e.clientY - st.startY) / st.boxSize) * sensitivity;
+    setPanX(Math.max(-1, Math.min(1, st.origPanX + dx)));
+    setPanY(Math.max(-1, Math.min(1, st.origPanY + dy)));
+  }
+
+  function handleFramePointerUp() {
+    dragStateRef.current = null;
+    setIsDraggingFrame(false);
+  }
+
+  function handleDraftVideoLoaded(e) {
+    const dur = e.currentTarget.duration;
+    if (Number.isFinite(dur) && dur > 0) {
+      setVideoDuration(dur);
+      setTrimStart(0);
+      setTrimEnd(Math.min(dur, 15));
+      setVideoCurTime(0);
+    }
+  }
+
+  function handleDraftVideoTimeUpdate(e) {
+    const v = e.currentTarget;
+    setVideoCurTime(v.currentTime);
+    if (trimEnd > trimStart + 0.3 && (v.currentTime >= trimEnd || v.currentTime < trimStart - 0.15)) {
+      v.currentTime = trimStart;
+    }
+  }
+
+  function seekDraftVideo(sec) {
+    if (previewVideoRef.current) {
+      previewVideoRef.current.currentTime = sec;
+      setVideoCurTime(sec);
+    }
   }
 
   function toggleLkRecipient(uid) {
@@ -570,6 +733,9 @@ export default function App() {
       source: imgEl,
       mirror: false,
       zoom,
+      panX,
+      panY,
+      fitMode,
       filterId,
       caption: resolvedOverlay.text,
       overlayIcon: resolvedOverlay.icon,
@@ -628,6 +794,14 @@ export default function App() {
           lkForm.append('caption', resolvedOverlay.text);
           lkForm.append('isPrivate', String(isPrivatePost));
           lkForm.append('recipients', JSON.stringify(lkSelectedRecipients));
+          if (draft.type === 'video') {
+            lkForm.append('trimStart', String(trimStart.toFixed(2)));
+            if (trimEnd > trimStart + 0.4) lkForm.append('trimEnd', String(trimEnd.toFixed(2)));
+            lkForm.append('zoom', String(zoom.toFixed(2)));
+            lkForm.append('panX', String(panX.toFixed(3)));
+            lkForm.append('panY', String(panY.toFixed(3)));
+            lkForm.append('fitMode', fitMode);
+          }
           if (resolvedOverlay.text || resolvedOverlay.icon) {
             lkForm.append('overlayJson', JSON.stringify(resolvedOverlay));
           }
@@ -1159,9 +1333,19 @@ export default function App() {
         {/* VIEW 1: CAMERA & GOLD STUDIO (EXACT LOCKET HOME EXPERIENCE)  */}
         {/* ============================================================ */}
         {view === 'camera' && (
-          <>
+          <div className="view-animate" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
             <div className="squircle-outer">
-              <div className="squircle-frame">
+              <div
+                ref={frameBoxRef}
+                className={`squircle-frame ${draft ? 'draggable' : ''} ${isDraggingFrame ? 'is-dragging' : ''}`}
+                onPointerDown={handleFramePointerDown}
+                onPointerMove={handleFramePointerMove}
+                onPointerUp={handleFramePointerUp}
+                onPointerCancel={handleFramePointerUp}
+              >
+                {shutterFlash && <div className="shutter-flash" />}
+                {draft && <div className={`crop-grid ${isDraggingFrame ? 'visible' : ''}`} />}
+
                 {!draft ? (
                   cameraError ? (
                     <div
@@ -1211,60 +1395,104 @@ export default function App() {
                       </button>
                     </>
                   )
-                ) : draft.type === 'video' ? (
-                  <video
-                    src={draft.url}
-                    controls
-                    autoPlay
-                    loop
-                    playsInline
-                    className="squircle-media"
-                  />
-                ) : (
-                  <img
-                    ref={previewImgRef}
-                    src={draft.url}
-                    alt="Preview"
-                    className="squircle-media"
-                    style={{
-                      filter: activeFilter.css,
-                      transform: `scale(${zoom})`,
-                      transition: 'transform 0.08s linear',
-                    }}
-                  />
-                )}
+                ) : (() => {
+                  const posX = ((1 - panX) / 2) * 100;
+                  const posY = ((1 - panY) / 2) * 100;
+                  const mediaStyle =
+                    fitMode === 'fit'
+                      ? {
+                          objectFit: 'contain',
+                          filter: activeFilter.css,
+                          transform: `translate(${panX * (zoom - 1) * 45}%, ${panY * (zoom - 1) * 45}%) scale(${zoom})`,
+                          position: 'relative',
+                          zIndex: 2,
+                        }
+                      : {
+                          objectFit: 'cover',
+                          objectPosition: `${posX}% ${posY}%`,
+                          transformOrigin: `${posX}% ${posY}%`,
+                          transform: `scale(${zoom})`,
+                          filter: activeFilter.css,
+                        };
+                  return draft.type === 'video' ? (
+                    <>
+                      {fitMode === 'fit' && (
+                        <video
+                          src={draft.url}
+                          autoPlay
+                          loop
+                          muted
+                          playsInline
+                          className="fit-backdrop"
+                        />
+                      )}
+                      <video
+                        ref={previewVideoRef}
+                        src={draft.url}
+                        autoPlay
+                        loop
+                        playsInline
+                        onLoadedMetadata={handleDraftVideoLoaded}
+                        onTimeUpdate={handleDraftVideoTimeUpdate}
+                        className="squircle-media"
+                        style={mediaStyle}
+                      />
+                    </>
+                  ) : (
+                    <>
+                      {fitMode === 'fit' && <img src={draft.url} alt="" className="fit-backdrop" />}
+                      <img
+                        ref={previewImgRef}
+                        src={draft.url}
+                        alt="Preview"
+                        draggable={false}
+                        className="squircle-media"
+                        style={mediaStyle}
+                      />
+                    </>
+                  );
+                })()}
 
                 {/* LIVE NATIVE LOCKET OVERLAY PILL */}
                 {draft && (resolvedOverlay.text || resolvedOverlay.icon) && (
-                  <div className="overlay-caption" style={previewOverlayStyle}>
+                  <div className="overlay-caption" style={{ ...previewOverlayStyle, zIndex: 6 }}>
                     {resolvedOverlay.icon && <span>{resolvedOverlay.icon}</span>}
                     <span>{resolvedOverlay.text}</span>
                   </div>
                 )}
 
                 {draft && (
-                  <div
-                    style={{
-                      position: 'absolute',
-                      top: 14,
-                      left: 16,
-                      padding: '5px 11px',
-                      borderRadius: 999,
-                      background: 'rgba(0,0,0,0.58)',
-                      fontSize: 11,
-                      fontWeight: 800,
-                      color: activeTheme.accentLight,
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      gap: 5,
-                      backdropFilter: 'blur(8px)',
-                    }}
-                  >
-                    <Crown size={12} />
-                    {draft.type === 'video'
-                      ? `Video Gold${draft.file ? ` · ${(draft.file.size / 1024 / 1024).toFixed(1)} MB` : ''}`
-                      : 'Gold Studio'}
-                  </div>
+                  <>
+                    <div
+                      style={{
+                        position: 'absolute',
+                        top: 14,
+                        left: 16,
+                        padding: '5px 11px',
+                        borderRadius: 999,
+                        background: 'rgba(0,0,0,0.58)',
+                        fontSize: 11,
+                        fontWeight: 800,
+                        color: activeTheme.accentLight,
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: 5,
+                        backdropFilter: 'blur(8px)',
+                        zIndex: 6,
+                      }}
+                    >
+                      <Crown size={12} />
+                      {draft.type === 'video'
+                        ? `Video${videoDuration > 0 ? ` · ${(trimEnd - trimStart).toFixed(1)}s` : ''}`
+                        : fitMode === 'fit'
+                          ? 'Khung Fit'
+                          : 'Khung 1:1'}
+                    </div>
+                    <div className="drag-hint-pill" style={{ zIndex: 6 }}>
+                      <Move size={11} style={{ verticalAlign: -1, marginRight: 4 }} />
+                      Kéo để căn
+                    </div>
+                  </>
                 )}
               </div>
             </div>
@@ -1316,7 +1544,7 @@ export default function App() {
               </>
             ) : (
               <>
-                {/* === LOCKET GOLD+ NATIVE OVERLAY & FILTER DECK === */}
+                {/* === LOCKET GOLD+ NATIVE OVERLAY, CROP & VIDEO TRIM DECK === */}
                 <div className="studio-deck">
                   <div className="mode-tabs">
                     <button
@@ -1328,10 +1556,10 @@ export default function App() {
                     </button>
                     <button
                       type="button"
-                      className={`mode-tab ${studioTab === 'filter' ? 'active' : ''}`}
-                      onClick={() => setStudioTab('filter')}
+                      className={`mode-tab ${studioTab === 'frame' ? 'active' : ''}`}
+                      onClick={() => setStudioTab('frame')}
                     >
-                      🎨 Bộ lọc & Zoom
+                      {draft.type === 'video' ? '✂️ Cắt & Khung' : '🖼️ Căn khung & Lọc'}
                     </button>
                     <button
                       type="button"
@@ -1388,38 +1616,174 @@ export default function App() {
                     </>
                   )}
 
-                  {studioTab === 'filter' && (
+                  {studioTab === 'frame' && (
                     <>
-                      <div className="chip-row">
-                        {PRO_FILTERS.map((f) => (
+                      {/* Video Trimmer (Only for Videos) */}
+                      {draft.type === 'video' && videoDuration > 0.5 && (
+                        <div className="trimmer-box">
+                          <div className="row-between">
+                            <span className="section-label" style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                              <Scissors size={12} color={activeTheme.accent} />
+                              Cắt đoạn video ({formatTimeSec(trimStart)} – {formatTimeSec(trimEnd)})
+                            </span>
+                            <span style={{ fontSize: 12, fontWeight: 800, color: activeTheme.accentLight }}>
+                              {(trimEnd - trimStart).toFixed(1)}s
+                            </span>
+                          </div>
+
+                          <div className="trimmer-track">
+                            <div
+                              className="trimmer-active"
+                              style={{
+                                left: `${(trimStart / videoDuration) * 100}%`,
+                                width: `${Math.max(2, ((trimEnd - trimStart) / videoDuration) * 100)}%`,
+                              }}
+                            />
+                            <div
+                              className="trimmer-playhead"
+                              style={{ left: `${Math.min(99, (videoCurTime / videoDuration) * 100)}%` }}
+                            />
+                          </div>
+
+                          <div className="row" style={{ gap: 10 }}>
+                            <div style={{ flex: 1 }}>
+                              <div style={{ fontSize: 11, color: '#9898a6', marginBottom: 2 }}>
+                                Bắt đầu: {formatTimeSec(trimStart)}
+                              </div>
+                              <input
+                                type="range"
+                                min="0"
+                                max={Math.max(0, videoDuration - 0.5)}
+                                step="0.1"
+                                value={trimStart}
+                                onChange={(e) => {
+                                  const v = Number(e.target.value);
+                                  const nextStart = Math.min(v, trimEnd - 0.5);
+                                  setTrimStart(Math.max(0, nextStart));
+                                  seekDraftVideo(Math.max(0, nextStart));
+                                }}
+                                style={{ width: '100%', accentColor: activeTheme.accent }}
+                              />
+                            </div>
+                            <div style={{ flex: 1 }}>
+                              <div style={{ fontSize: 11, color: '#9898a6', marginBottom: 2 }}>
+                                Kết thúc: {formatTimeSec(trimEnd)}
+                              </div>
+                              <input
+                                type="range"
+                                min="0.5"
+                                max={videoDuration}
+                                step="0.1"
+                                value={trimEnd}
+                                onChange={(e) => {
+                                  const v = Number(e.target.value);
+                                  const nextEnd = Math.max(v, trimStart + 0.5);
+                                  setTrimEnd(Math.min(videoDuration, nextEnd));
+                                  seekDraftVideo(Math.max(trimStart, nextEnd - 0.8));
+                                }}
+                                style={{ width: '100%', accentColor: activeTheme.accent }}
+                              />
+                            </div>
+                          </div>
+
+                          <div className="chip-row">
+                            <button
+                              type="button"
+                              className="chip"
+                              onClick={() => {
+                                setTrimStart(0);
+                                setTrimEnd(videoDuration);
+                                seekDraftVideo(0);
+                              }}
+                            >
+                              Toàn bộ ({videoDuration.toFixed(0)}s)
+                            </button>
+                            {[5, 10, 15].map(
+                              (sec) =>
+                                videoDuration > sec && (
+                                  <button
+                                    key={sec}
+                                    type="button"
+                                    className="chip"
+                                    onClick={() => {
+                                      const end = Math.min(videoDuration, trimStart + sec);
+                                      setTrimEnd(end);
+                                      seekDraftVideo(trimStart);
+                                    }}
+                                  >
+                                    Đoạn {sec}s
+                                  </button>
+                                )
+                            )}
+                          </div>
+                        </div>
+                      )}
+
+                      {/* Fit / Fill 1:1 Framing Controls (Works for BOTH Image & Video!) */}
+                      <div className="row-between">
+                        <div className="row" style={{ gap: 6 }}>
                           <button
-                            key={f.id}
                             type="button"
-                            className={`chip ${filterId === f.id ? 'active' : ''}`}
-                            onClick={() => setFilterId(f.id)}
+                            className={`chip ${fitMode === 'fill' ? 'active' : ''}`}
+                            onClick={() => setFitMode('fill')}
                           >
-                            {f.label}
+                            <Maximize2 size={13} /> Fill 1:1 (Kéo cắt)
                           </button>
-                        ))}
+                          <button
+                            type="button"
+                            className={`chip ${fitMode === 'fit' ? 'active' : ''}`}
+                            onClick={() => {
+                              setFitMode('fit');
+                              setPanX(0);
+                              setPanY(0);
+                              setZoom(1);
+                            }}
+                          >
+                            <Minimize2 size={13} /> Fit (Giữ đủ ảnh + nền mờ)
+                          </button>
+                        </div>
+                        <button
+                          type="button"
+                          className="btn-secondary"
+                          style={{ padding: '6px 9px' }}
+                          onClick={resetFraming}
+                          title="Đặt lại vị trí khung"
+                        >
+                          <RotateCcw size={13} />
+                        </button>
                       </div>
+
+                      <div>
+                        <div className="row-between" style={{ marginBottom: 4 }}>
+                          <span className="section-label">Thu phóng kích cỡ (kéo trực tiếp trên khung)</span>
+                          <span style={{ fontSize: 12, color: activeTheme.accentLight, fontWeight: 800 }}>
+                            {zoom.toFixed(1)}x
+                          </span>
+                        </div>
+                        <input
+                          type="range"
+                          min="1"
+                          max="3"
+                          step="0.05"
+                          value={zoom}
+                          onChange={(e) => setZoom(Number(e.target.value))}
+                          style={{ width: '100%', accentColor: activeTheme.accent }}
+                        />
+                      </div>
+
                       {draft.type === 'image' && (
                         <>
-                          <div>
-                            <div className="row-between" style={{ marginBottom: 4 }}>
-                              <span className="section-label">Zoom crop 1:1</span>
-                              <span style={{ fontSize: 12, color: activeTheme.accentLight, fontWeight: 800 }}>
-                                {zoom.toFixed(1)}x
-                              </span>
-                            </div>
-                            <input
-                              type="range"
-                              min="1"
-                              max="2.5"
-                              step="0.1"
-                              value={zoom}
-                              onChange={(e) => setZoom(Number(e.target.value))}
-                              style={{ width: '100%', accentColor: activeTheme.accent }}
-                            />
+                          <div className="chip-row">
+                            {PRO_FILTERS.map((f) => (
+                              <button
+                                key={f.id}
+                                type="button"
+                                className={`chip ${filterId === f.id ? 'active' : ''}`}
+                                onClick={() => setFilterId(f.id)}
+                              >
+                                {f.label}
+                              </button>
+                            ))}
                           </div>
                           <label className="row" style={{ fontSize: 12.5, color: '#c4c4d0', cursor: 'pointer' }}>
                             <input
@@ -1428,7 +1792,7 @@ export default function App() {
                               onChange={(e) => setBakeOverlays(e.target.checked)}
                               style={{ accentColor: activeTheme.accent }}
                             />
-                            In đè caption vào ảnh (mặc định Locket hiển thị pill gốc sắc nét hơn)
+                            In đè caption vào ảnh (mặc định Locket hiện pill gốc sắc nét hơn)
                           </label>
                         </>
                       )}
@@ -1561,14 +1925,14 @@ export default function App() {
                 </div>
               </>
             )}
-          </>
+          </div>
         )}
 
         {/* ============================================================ */}
         {/* VIEW 2: EXACT LOCKET VERTICAL FEED                           */}
         {/* ============================================================ */}
         {view === 'feed' && (
-          <>
+          <div className="view-animate" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
             <div className="row-between">
               <div className="chip-row" style={{ flex: 1 }}>
                 {locketSession && (
@@ -1602,8 +1966,11 @@ export default function App() {
             </div>
 
             {lkFeedLoading && activeFeedItems.length === 0 ? (
-              <div className="panel" style={{ textAlign: 'center', color: '#9898a6', padding: 30 }}>
-                Đang tải ảnh & lịch sử từ Locket gốc...
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
+                <div className="skeleton-card" />
+                <div style={{ textAlign: 'center', color: '#9898a6', fontSize: 13, fontWeight: 700 }}>
+                  Đang tải ảnh & lịch sử cũ từ Locket gốc...
+                </div>
               </div>
             ) : activeFeedItems.length === 0 ? (
               <div className="panel" style={{ textAlign: 'center', padding: 28 }}>
@@ -1722,9 +2089,15 @@ export default function App() {
                     className="btn-secondary"
                     style={{ width: '100%' }}
                     disabled={lkFeedLoading}
-                    onClick={() => loadLocketFeed(null, { append: true })}
+                    onClick={() =>
+                      loadLocketFeed(null, {
+                        append: true,
+                        targetUid: selectedFriendUid,
+                        pages: 3,
+                      })
+                    }
                   >
-                    {lkFeedLoading ? 'Đang tải thêm...' : 'Tải thêm ảnh cũ từ Locket gốc'}
+                    {lkFeedLoading ? 'Đang tải sâu lịch sử cũ...' : 'Tải thêm ảnh cũ hơn nữa từ Locket gốc'}
                   </button>
                 )}
               </div>
@@ -1761,14 +2134,14 @@ export default function App() {
                 <Play size={18} color={activeTheme.accentLight} />
               </button>
             </div>
-          </>
+          </div>
         )}
 
         {/* ============================================================ */}
         {/* VIEW 3: LOCKET GOLD UNLIMITED HISTORY GRID & RECAP           */}
         {/* ============================================================ */}
         {view === 'grid' && (
-          <>
+          <div className="view-animate" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
             <div className="row-between">
               <div>
                 <div style={{ fontWeight: 900, fontSize: 18 }}>
@@ -1842,9 +2215,15 @@ export default function App() {
                 className="btn-secondary"
                 style={{ width: '100%', marginBottom: 86 }}
                 disabled={lkFeedLoading}
-                onClick={() => loadLocketFeed(null, { append: true })}
+                onClick={() =>
+                  loadLocketFeed(null, {
+                    append: true,
+                    targetUid: selectedFriendUid,
+                    pages: 3,
+                  })
+                }
               >
-                {lkFeedLoading ? 'Đang tải...' : 'Tải thêm ảnh cũ'}
+                {lkFeedLoading ? 'Đang tải sâu lịch sử cũ...' : 'Tải thêm ảnh cũ hơn nữa'}
               </button>
             )}
 
@@ -1863,7 +2242,7 @@ export default function App() {
                 <RefreshCw size={18} />
               </button>
             </div>
-          </>
+          </div>
         )}
       </main>
 
@@ -1974,12 +2353,7 @@ export default function App() {
 
             <div
               className="friend-list-row"
-              onClick={() => {
-                setSelectedFriendUid('all');
-                setFeedSource('locket');
-                setView('feed');
-                setShowFriendsSheet(false);
-              }}
+              onClick={() => handleSelectFriendDeepHistory('all')}
             >
               <div className="row">
                 <span className="avatar-circle">👥</span>
@@ -1991,18 +2365,16 @@ export default function App() {
             {locketSession && (
               <div
                 className="friend-list-row"
-                onClick={() => {
-                  setSelectedFriendUid(locketSession.localId);
-                  setFeedSource('locket');
-                  setView('feed');
-                  setShowFriendsSheet(false);
-                }}
+                onClick={() => handleSelectFriendDeepHistory(locketSession.localId)}
               >
                 <div className="row">
                   <span className="avatar-circle">
                     {lkSelf?.profilePictureUrl ? <img src={lkSelf.profilePictureUrl} alt="" /> : '👑'}
                   </span>
-                  <div style={{ fontWeight: 800 }}>Ảnh của tôi</div>
+                  <div>
+                    <div style={{ fontWeight: 800 }}>Ảnh của tôi</div>
+                    <div style={{ fontSize: 11.5, color: '#9898a6' }}>Kéo cả lịch sử ảnh cũ trước đây</div>
+                  </div>
                 </div>
                 {selectedFriendUid === locketSession.localId && (
                   <Check size={18} color={activeTheme.accent} />
@@ -2015,12 +2387,7 @@ export default function App() {
                 <div
                   key={f.uid}
                   className="friend-list-row"
-                  onClick={() => {
-                    setSelectedFriendUid(f.uid);
-                    setFeedSource('locket');
-                    setView('feed');
-                    setShowFriendsSheet(false);
-                  }}
+                  onClick={() => handleSelectFriendDeepHistory(f.uid)}
                 >
                   <div className="row">
                     <span className="avatar-circle">

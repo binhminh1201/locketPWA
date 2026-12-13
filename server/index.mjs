@@ -1266,9 +1266,10 @@ app.post(
     const idToken = String(req.body.idToken || '').trim();
     const localId = String(req.body.localId || '').trim();
     const appCheckToken = String(req.body.appCheckToken || '').trim();
-    const syncToken = req.body.syncToken ? String(req.body.syncToken) : '';
-    const lastFetch = Number(req.body.lastFetch || 1);
-    const excludedUsers = Array.isArray(req.body.excludedUsers) ? req.body.excludedUsers : [];
+    const initialSyncToken = req.body.syncToken ? String(req.body.syncToken) : '';
+    const targetUid = req.body.targetUid ? String(req.body.targetUid).trim() : '';
+    const allFriendUids = Array.isArray(req.body.allFriendUids) ? req.body.allFriendUids : [];
+    const maxPages = Math.max(1, Math.min(8, Number(req.body.pages || 3)));
     if (!idToken) return res.status(401).json({ error: 'Thiếu Locket idToken.' });
 
     const headers = {
@@ -1277,33 +1278,79 @@ app.post(
     };
     if (appCheckToken) headers['X-Firebase-AppCheck'] = appCheckToken;
 
-    const payloadData = {
-      excluded_users: excludedUsers,
-      should_count_missed_moments: true,
-      include_group_moments: true,
-      analytics: buildLocketAnalytics(localId),
-    };
-    if (syncToken) payloadData.sync_token = syncToken;
-    else if (lastFetch && lastFetch > 1) payloadData.last_fetch = lastFetch;
-
-    const lkRes = await fetch('https://api.locketcamera.com/getLatestMomentV2', {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({ data: payloadData }),
-    });
-    const data = await lkRes.json().catch(() => ({}));
-    if (!lkRes.ok) {
-      return res
-        .status(lkRes.status)
-        .json({ error: data.error?.message || `Locket API lỗi (${lkRes.status})` });
+    // When filtering a specific friend (or self), exclude other friends so Locket digs deep into that person's old history
+    let excludedUsers = Array.isArray(req.body.excludedUsers) ? req.body.excludedUsers : [];
+    if (targetUid && targetUid !== 'all' && allFriendUids.length > 0 && excludedUsers.length === 0) {
+      excludedUsers = allFriendUids.filter((u) => u && u !== targetUid);
     }
 
-    const resultObj = data?.result || {};
-    const raw = Array.isArray(resultObj.data) ? resultObj.data : [];
-    const authorUids = [...new Set(raw.map((m) => m.user).filter(Boolean))];
+    const collectedRaw = [];
+    const seenIds = new Set();
+    let currentSync = initialSyncToken;
+    let reachedEnd = false;
+
+    for (let page = 0; page < maxPages; page++) {
+      const payloadData = {
+        excluded_users: excludedUsers,
+        should_count_missed_moments: true,
+        include_group_moments: true,
+        analytics: buildLocketAnalytics(localId),
+      };
+      if (currentSync) payloadData.sync_token = currentSync;
+
+      const lkRes = await fetch('https://api.locketcamera.com/getLatestMomentV2', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ data: payloadData }),
+      });
+      const data = await lkRes.json().catch(() => ({}));
+      if (!lkRes.ok) {
+        if (page === 0) {
+          return res
+            .status(lkRes.status)
+            .json({ error: data.error?.message || `Locket API lỗi (${lkRes.status})` });
+        }
+        break;
+      }
+
+      const resultObj = data?.result || {};
+      if (resultObj.status === 304) {
+        reachedEnd = true;
+        break;
+      }
+
+      const batch = Array.isArray(resultObj.data) ? resultObj.data : [];
+      if (batch.length === 0) {
+        reachedEnd = true;
+        break;
+      }
+
+      let newInBatch = 0;
+      let lastUidInBatch = '';
+      for (const m of batch) {
+        const mid = m.canonical_uid || m.id || '';
+        if (mid) lastUidInBatch = mid;
+        if (mid && seenIds.has(mid)) continue;
+        if (mid) seenIds.add(mid);
+        newInBatch++;
+        if (!targetUid || targetUid === 'all' || m.user === targetUid) {
+          collectedRaw.push(m);
+        }
+      }
+
+      const serverNext = resultObj.sync_token || resultObj.page_token || lastUidInBatch;
+      if (!serverNext || serverNext === currentSync || newInBatch === 0) {
+        reachedEnd = true;
+        break;
+      }
+      currentSync = serverNext;
+      if (collectedRaw.length >= 120) break;
+    }
+
+    const authorUids = [...new Set(collectedRaw.map((m) => m.user).filter(Boolean))];
     const userMap = await resolveLocketUsersBatch(authorUids, idToken, appCheckToken);
 
-    const moments = raw.map((m) => {
+    const moments = collectedRaw.map((m) => {
       const author = userMap.get(m.user);
       const sec = m.date?._seconds || m.date?.seconds || 0;
       const ovStyle = extractOverlayStyleFromMoment(m);
@@ -1326,13 +1373,10 @@ app.post(
       };
     });
 
-    const lastMomentId = moments.length > 0 ? moments[moments.length - 1].id : '';
-    const nextSyncToken =
-      resultObj.sync_token || resultObj.page_token || (moments.length >= 10 ? lastMomentId : '');
     res.json({
       moments,
-      syncToken: nextSyncToken,
-      hasMore: Boolean(nextSyncToken && nextSyncToken !== syncToken),
+      syncToken: currentSync,
+      hasMore: !reachedEnd && Boolean(currentSync),
     });
   })
 );
@@ -1543,7 +1587,35 @@ function runFfmpeg(args) {
   });
 }
 
-async function prepareVideoForLocket(inputBuffer, originalName = 'clip.mp4', mimetype = 'video/mp4') {
+function buildVideoFrameFilter({ dim, zoom = 1, panX = 0, panY = 0, fitMode = 'fill' }) {
+  const z = Math.max(1, Math.min(3, Number(zoom) || 1));
+  const px = Math.max(-1, Math.min(1, Number(panX) || 0));
+  const py = Math.max(-1, Math.min(1, Number(panY) || 0));
+
+  if (fitMode === 'fit') {
+    return {
+      isComplex: true,
+      filter: `[0:v]scale=${dim}:${dim}:force_original_aspect_ratio=increase,crop=${dim}:${dim},boxblur=18:3[bg];[0:v]scale=${dim}:${dim}:force_original_aspect_ratio=decrease[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2,format=yuv420p[vout]`,
+    };
+  }
+
+  // Fill 1:1 with user-aligned panX (-1..1), panY (-1..1), zoom (1..3)
+  // panX > 0 means user dragged image RIGHT -> crop window shifts LEFT (smaller x)
+  const factorX = ((1 - px) / 2).toFixed(4);
+  const factorY = ((1 - py) / 2).toFixed(4);
+  const zStr = z.toFixed(3);
+  return {
+    isComplex: false,
+    filter: `crop=w='min(iw,ih)/${zStr}':h='min(iw,ih)/${zStr}':x='(iw-min(iw,ih)/${zStr})*${factorX}':y='(ih-min(iw,ih)/${zStr})*${factorY}',scale=${dim}:${dim}`,
+  };
+}
+
+async function prepareVideoForLocket(
+  inputBuffer,
+  originalName = 'clip.mp4',
+  mimetype = 'video/mp4',
+  options = {}
+) {
   const LOCKET_MAX_VIDEO_BYTES = 6_200_000; // Locket hard limit is 6,291,455 bytes
   const tmpId = `lkvid_${Date.now()}_${uuidv4().slice(0, 8)}`;
   const inExt = path.extname(originalName || '').toLowerCase() || '.mp4';
@@ -1557,52 +1629,67 @@ async function prepareVideoForLocket(inputBuffer, originalName = 'clip.mp4', mim
     // 1. Probe duration & audio
     const probe = await runFfmpeg(['-i', inPath]);
     const durMatch = probe.stderr.match(/Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/);
-    let duration = 8;
+    let totalDuration = 8;
     if (durMatch) {
-      duration =
+      totalDuration =
         Number(durMatch[1]) * 3600 + Number(durMatch[2]) * 60 + Number(durMatch[3]);
-      if (!Number.isFinite(duration) || duration <= 0.2) duration = 5;
+      if (!Number.isFinite(totalDuration) || totalDuration <= 0.2) totalDuration = 5;
     }
     const hasAudio = probe.stderr.includes('Audio:');
 
-    // 2. Always extract crisp 1020x1020 square WebP thumbnail
-    const seekSec = Math.min(0.5, duration / 3).toFixed(2);
-    await runFfmpeg([
-      '-y',
-      '-ss',
-      seekSec,
-      '-i',
-      inPath,
-      '-vframes',
-      '1',
-      '-vf',
-      'crop=min(iw\\,ih):min(iw\\,ih),scale=1020:1020',
-      '-c:v',
-      'libwebp',
-      '-q:v',
-      '82',
-      thumbPath,
-    ]);
+    const trimStart = Math.max(0, Math.min(totalDuration - 0.5, Number(options.trimStart) || 0));
+    const rawEnd = Number(options.trimEnd);
+    const trimEnd =
+      Number.isFinite(rawEnd) && rawEnd > trimStart + 0.4
+        ? Math.min(totalDuration, rawEnd)
+        : totalDuration;
+    const clipDuration = Math.max(0.5, trimEnd - trimStart);
+    const isTrimmed = trimStart > 0.05 || trimEnd < totalDuration - 0.15;
+
+    const zoom = Math.max(1, Math.min(3, Number(options.zoom) || 1));
+    const panX = Math.max(-1, Math.min(1, Number(options.panX) || 0));
+    const panY = Math.max(-1, Math.min(1, Number(options.panY) || 0));
+    const fitMode = options.fitMode === 'fit' ? 'fit' : 'fill';
+    const hasCustomFrame = zoom > 1.01 || Math.abs(panX) > 0.01 || Math.abs(panY) > 0.01 || fitMode === 'fit';
+
+    // 2. Always extract crisp 1020x1020 square WebP thumbnail at trimStart with the exact same crop/fit
+    const thumbFilter = buildVideoFrameFilter({ dim: 1020, zoom, panX, panY, fitMode });
+    const thumbSeek = (trimStart + Math.min(0.3, clipDuration / 4)).toFixed(2);
+    const thumbArgs = ['-y', '-ss', thumbSeek, '-i', inPath, '-vframes', '1'];
+    if (thumbFilter.isComplex) {
+      thumbArgs.push('-filter_complex', thumbFilter.filter, '-map', '[vout]');
+    } else {
+      thumbArgs.push('-vf', thumbFilter.filter);
+    }
+    thumbArgs.push('-c:v', 'libwebp', '-q:v', '82', thumbPath);
+    await runFfmpeg(thumbArgs);
     const thumbBuffer = fs.existsSync(thumbPath) ? fs.readFileSync(thumbPath) : null;
 
-    // 3. Compress & normalize to 1:1 H.264/AAC MP4 if >= 5.6MB or non-MP4 (e.g. iOS .mov/.webm)
+    // 3. Transcode whenever trimmed, custom-framed, >= 5.6MB, or non-MP4
     const isMp4 = mimetype === 'video/mp4' && inExt === '.mp4';
-    const needsTranscode = inputBuffer.length >= 5_600_000 || !isMp4;
+    const needsTranscode =
+      inputBuffer.length >= 5_600_000 || !isMp4 || isTrimmed || hasCustomFrame;
     let videoBuffer = inputBuffer;
 
-    if (needsTranscode) {
-      const targetBytes = 5_100_000;
-      const totalKbps = Math.floor((targetBytes * 8) / Math.max(duration, 1) / 1000);
-      const audioKbps = hasAudio ? (duration > 60 ? 64 : 96) : 0;
-      const videoKbps = Math.max(180, Math.min(2800, Math.floor(totalKbps * 0.88 - audioKbps)));
-      const scaleDim = duration > 45 ? 540 : 720;
+    const encodePass = async (scaleDim, targetBytes, fpsCap, audioBitrate) => {
+      const totalKbps = Math.floor((targetBytes * 8) / Math.max(clipDuration, 1) / 1000);
+      const aKbps = hasAudio ? audioBitrate : 0;
+      const vKbps = Math.max(120, Math.min(3200, Math.floor(totalKbps * 0.88 - aKbps)));
+      const vf = buildVideoFrameFilter({ dim: scaleDim, zoom, panX, panY, fitMode });
 
-      const args = [
-        '-y',
-        '-i',
-        inPath,
-        '-vf',
-        `crop=min(iw\\,ih):min(iw\\,ih),scale=${scaleDim}:${scaleDim}`,
+      const args = ['-y'];
+      if (trimStart > 0.02) args.push('-ss', trimStart.toFixed(2));
+      args.push('-i', inPath);
+      if (isTrimmed) args.push('-t', clipDuration.toFixed(2));
+
+      if (vf.isComplex) {
+        args.push('-filter_complex', vf.filter, '-map', '[vout]');
+        if (hasAudio) args.push('-map', '0:a?');
+      } else {
+        args.push('-vf', vf.filter);
+      }
+
+      args.push(
         '-c:v',
         'libx264',
         '-preset',
@@ -1610,18 +1697,18 @@ async function prepareVideoForLocket(inputBuffer, originalName = 'clip.mp4', mim
         '-pix_fmt',
         'yuv420p',
         '-b:v',
-        `${videoKbps}k`,
+        `${vKbps}k`,
         '-maxrate',
-        `${Math.floor(videoKbps * 1.15)}k`,
+        `${Math.floor(vKbps * 1.15)}k`,
         '-bufsize',
-        `${videoKbps * 2}k`,
+        `${vKbps * 2}k`,
         '-r',
-        duration > 60 ? '24' : '30',
+        String(fpsCap),
         '-movflags',
-        '+faststart',
-      ];
+        '+faststart'
+      );
       if (hasAudio) {
-        args.push('-c:a', 'aac', '-b:a', `${audioKbps}k`, '-ac', '2');
+        args.push('-c:a', 'aac', '-b:a', `${aKbps}k`, '-ac', aKbps <= 64 ? '1' : '2');
       } else {
         args.push('-an');
       }
@@ -1629,45 +1716,27 @@ async function prepareVideoForLocket(inputBuffer, originalName = 'clip.mp4', mim
 
       const enc = await runFfmpeg(args);
       if (enc.code === 0 && fs.existsSync(outPath)) {
-        videoBuffer = fs.readFileSync(outPath);
+        return fs.readFileSync(outPath);
       }
+      return null;
+    };
 
-      // Hard safety pass if still >= 6.2 MB
+    if (needsTranscode) {
+      const pass1 = await encodePass(
+        clipDuration > 45 ? 540 : 720,
+        5_100_000,
+        clipDuration > 60 ? 24 : 30,
+        clipDuration > 60 ? 64 : 96
+      );
+      if (pass1) videoBuffer = pass1;
+
       if (videoBuffer.length >= LOCKET_MAX_VIDEO_BYTES) {
-        const safeVideoKbps = Math.max(120, Math.floor(videoKbps * 0.62));
-        const safeArgs = [
-          '-y',
-          '-i',
-          inPath,
-          '-vf',
-          'crop=min(iw\\,ih):min(iw\\,ih),scale=480:480',
-          '-c:v',
-          'libx264',
-          '-preset',
-          'veryfast',
-          '-pix_fmt',
-          'yuv420p',
-          '-b:v',
-          `${safeVideoKbps}k`,
-          '-maxrate',
-          `${safeVideoKbps}k`,
-          '-bufsize',
-          `${safeVideoKbps * 2}k`,
-          '-r',
-          '24',
-          '-movflags',
-          '+faststart',
-          ...(hasAudio ? ['-c:a', 'aac', '-b:a', '48k', '-ac', '1'] : ['-an']),
-          outPath,
-        ];
-        const enc2 = await runFfmpeg(safeArgs);
-        if (enc2.code === 0 && fs.existsSync(outPath)) {
-          videoBuffer = fs.readFileSync(outPath);
-        }
+        const pass2 = await encodePass(480, 4_200_000, 24, 48);
+        if (pass2) videoBuffer = pass2;
       }
     }
 
-    return { videoBuffer, thumbBuffer, duration };
+    return { videoBuffer, thumbBuffer, duration: clipDuration };
   } finally {
     for (const p of [inPath, thumbPath, outPath]) {
       if (fs.existsSync(p)) {
@@ -1735,7 +1804,15 @@ app.post(
         const prep = await prepareVideoForLocket(
           mediaFile.buffer,
           mediaFile.originalname,
-          mediaFile.mimetype
+          mediaFile.mimetype,
+          {
+            trimStart: req.body.trimStart,
+            trimEnd: req.body.trimEnd,
+            zoom: req.body.zoom,
+            panX: req.body.panX,
+            panY: req.body.panY,
+            fitMode: req.body.fitMode,
+          }
         );
         finalVideoBuf = prep.videoBuffer;
         if (prep.thumbBuffer) finalThumbBuf = prep.thumbBuffer;
