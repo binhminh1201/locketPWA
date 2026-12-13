@@ -914,7 +914,7 @@ app.post(
         `https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=${encodeURIComponent(apiKey)}`,
         {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', ...LOCKET_FIREBASE_HEADERS },
           body: JSON.stringify({ email, password, returnSecureToken: true }),
         }
       );
