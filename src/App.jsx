@@ -250,6 +250,7 @@ export default function App() {
   const [isPrivatePost, setIsPrivatePost] = useState(false);
   const [lkSelectedRecipients, setLkSelectedRecipients] = useState(['all']);
   const [uploading, setUploading] = useState(false);
+  const [uploadProgressText, setUploadProgressText] = useState('');
 
   const activeTheme = useMemo(
     () => CAMERA_THEMES.find((t) => t.id === themeId) || CAMERA_THEMES[0],
@@ -774,13 +775,16 @@ export default function App() {
   async function handlePublishMoment() {
     if (!draft) return;
     setUploading(true);
+    setLastLocketError('');
+    setUploadProgressText(
+      draft.type === 'video'
+        ? 'Đang cắt & nén video (<6MB) trên server...'
+        : 'Đang xuất ảnh 1:1 & đẩy lên Locket...'
+    );
     try {
-      if (draft.type === 'video') {
-        showToast('Đang nén video chuẩn Locket (<6MB) & tải lên...');
-      }
       const { mediaBlob, mediaName, thumbBlob } = await buildPreparedMedia();
 
-      // 1. Push natively to Locket Original FIRST (avoids Cloudinary 10MB free cap blocking large videos)
+      // 1. Push natively to Locket Original FIRST
       let locketSynced = false;
       let locketErr = '';
       if (locketSession && syncToLocket) {
@@ -809,16 +813,23 @@ export default function App() {
           await api.locketUpload(lkForm);
           locketSynced = true;
         } catch (err) {
-          locketErr = err.message;
+          locketErr = err.message || 'Lỗi kết nối server upload Locket.';
         }
       }
 
-      // 2. Mirror lightweight media to PWA/Widget (for videos > 8MB, mirror thumbnail so Widget updates without hitting Cloudinary cap)
+      if (locketErr) {
+        // Keep draft intact so user doesn't lose their crop/trim/caption!
+        setLastLocketError(locketErr);
+        showToast('Đăng Locket lỗi — xem khung đỏ ở trên');
+        return;
+      }
+
+      // 2. Mirror lightweight media to PWA/Widget
+      let pwaSaved = false;
       try {
         const pwaBlob =
           draft.type === 'video' && mediaBlob.size > 8_000_000 && thumbBlob ? thumbBlob : mediaBlob;
-        const pwaName =
-          pwaBlob === thumbBlob ? `thumb_${Date.now()}.webp` : mediaName;
+        const pwaName = pwaBlob === thumbBlob ? `thumb_${Date.now()}.webp` : mediaName;
         if (pwaBlob.size <= 9_500_000) {
           const pwaForm = new FormData();
           pwaForm.append('media', pwaBlob, pwaName);
@@ -827,31 +838,37 @@ export default function App() {
           pwaForm.append('filter', filterId);
           pwaForm.append('recipients', JSON.stringify(['all']));
           await api.uploadMoment(pwaForm);
+          pwaSaved = true;
         }
       } catch {
-        // never fail main Locket post if secondary PWA backup fails
+        // secondary backup optional
       }
 
       clearDraft();
       await loadMoments();
       if (locketSynced) {
         setLastLocketError('');
-        await loadLocketFeed(null, { append: false });
+        await loadLocketFeed(null, { append: false, targetUid: 'all', pages: 2 });
         setFeedSource('locket');
         setSelectedFriendUid('all');
         setView('feed');
-        showToast(draft.type === 'video' ? 'Đã đăng Video lên Locket gốc 👑' : 'Đã gửi lên Locket gốc 👑');
-      } else if (locketErr) {
-        setLastLocketError(locketErr);
-        showToast('Lỗi đẩy Locket gốc (xem khung đỏ)');
-      } else {
+        showToast(
+          draft.type === 'video' ? 'Đã đăng Video lên Locket gốc 👑' : 'Đã gửi lên Locket gốc 👑'
+        );
+      } else if (pwaSaved) {
         setView('feed');
         showToast('Đã đăng lên PWA & Widget!');
+      } else {
+        setLastLocketError(
+          'Tài khoản chưa liên kết Locket gốc (hoặc đang tắt Tự đẩy ảnh trong Cài đặt) và file vượt 9.5MB.'
+        );
       }
     } catch (err) {
-      showToast(err.message);
+      setLastLocketError(err.message || 'Lỗi không xác định khi xử lý media.');
+      showToast('Lỗi xử lý media — xem khung đỏ ở trên');
     } finally {
       setUploading(false);
+      setUploadProgressText('');
     }
   }
 
@@ -1895,6 +1912,20 @@ export default function App() {
                         </button>
                       );
                     })}
+                  </div>
+                )}
+
+                {uploading && uploadProgressText && (
+                  <div
+                    style={{
+                      textAlign: 'center',
+                      fontSize: 12.5,
+                      fontWeight: 800,
+                      color: activeTheme.accentLight,
+                      padding: '4px 0',
+                    }}
+                  >
+                    ⏳ {uploadProgressText}
                   </div>
                 )}
 

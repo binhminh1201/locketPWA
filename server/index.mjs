@@ -542,6 +542,31 @@ const upload = multer({
   },
 });
 
+// Disk-backed multer for Locket uploads so large videos never spike 512MB Render Free RAM
+const locketDiskUpload = multer({
+  storage: multer.diskStorage({
+    destination: (_req, _file, cb) => cb(null, os.tmpdir()),
+    filename: (_req, file, cb) => {
+      const ext = path.extname(file.originalname || '').toLowerCase() || '.bin';
+      cb(null, `lk_up_${Date.now()}_${uuidv4().slice(0, 8)}${ext}`);
+    },
+  }),
+  limits: { fileSize: 60 * 1024 * 1024 },
+  fileFilter: (_req, file, cb) => {
+    if (file.mimetype.startsWith('image/') || file.mimetype.startsWith('video/')) {
+      cb(null, true);
+    } else {
+      cb(new Error('Chỉ hỗ trợ ảnh hoặc video.'));
+    }
+  },
+});
+
+const recentLocketUploads = []; // Non-sensitive diagnostics ring buffer (max 5)
+function recordUploadDiag(entry) {
+  recentLocketUploads.unshift({ at: new Date().toISOString(), ...entry });
+  if (recentLocketUploads.length > 5) recentLocketUploads.length = 5;
+}
+
 const app = express();
 app.use(cors());
 app.use(express.json({ limit: '2mb' }));
@@ -572,6 +597,7 @@ app.get(
       db: USE_SUPABASE ? 'supabase' : 'local',
       media: USE_CLOUDINARY ? 'cloudinary' : 'local',
       ...stats,
+      recentLocketUploads,
     });
   })
 );
@@ -1610,20 +1636,18 @@ function buildVideoFrameFilter({ dim, zoom = 1, panX = 0, panY = 0, fitMode = 'f
   };
 }
 
-async function prepareVideoForLocket(
-  inputBuffer,
+async function prepareVideoForLocketFromFile(
+  inPath,
   originalName = 'clip.mp4',
   mimetype = 'video/mp4',
   options = {}
 ) {
-  const LOCKET_MAX_VIDEO_BYTES = 6_200_000; // Locket hard limit is 6,291,455 bytes
+  const LOCKET_MAX_VIDEO_BYTES = 6_200_000;
   const tmpId = `lkvid_${Date.now()}_${uuidv4().slice(0, 8)}`;
   const inExt = path.extname(originalName || '').toLowerCase() || '.mp4';
-  const inPath = path.join(os.tmpdir(), `${tmpId}_in${inExt}`);
   const thumbPath = path.join(os.tmpdir(), `${tmpId}_thumb.webp`);
   const outPath = path.join(os.tmpdir(), `${tmpId}_out.mp4`);
-
-  fs.writeFileSync(inPath, inputBuffer);
+  const inputSize = fs.statSync(inPath).size;
 
   try {
     // 1. Probe duration & audio
@@ -1650,12 +1674,13 @@ async function prepareVideoForLocket(
     const panX = Math.max(-1, Math.min(1, Number(options.panX) || 0));
     const panY = Math.max(-1, Math.min(1, Number(options.panY) || 0));
     const fitMode = options.fitMode === 'fit' ? 'fit' : 'fill';
-    const hasCustomFrame = zoom > 1.01 || Math.abs(panX) > 0.01 || Math.abs(panY) > 0.01 || fitMode === 'fit';
+    const hasCustomFrame =
+      zoom > 1.01 || Math.abs(panX) > 0.01 || Math.abs(panY) > 0.01 || fitMode === 'fit';
 
-    // 2. Always extract crisp 1020x1020 square WebP thumbnail at trimStart with the exact same crop/fit
-    const thumbFilter = buildVideoFrameFilter({ dim: 1020, zoom, panX, panY, fitMode });
-    const thumbSeek = (trimStart + Math.min(0.3, clipDuration / 4)).toFixed(2);
-    const thumbArgs = ['-y', '-ss', thumbSeek, '-i', inPath, '-vframes', '1'];
+    // 2. Extract 720x720 square WebP thumbnail at trimStart (low-RAM single thread)
+    const thumbFilter = buildVideoFrameFilter({ dim: 720, zoom, panX, panY, fitMode });
+    const thumbSeek = (trimStart + Math.min(0.25, clipDuration / 4)).toFixed(2);
+    const thumbArgs = ['-y', '-threads', '1', '-ss', thumbSeek, '-i', inPath, '-vframes', '1'];
     if (thumbFilter.isComplex) {
       thumbArgs.push('-filter_complex', thumbFilter.filter, '-map', '[vout]');
     } else {
@@ -1666,18 +1691,18 @@ async function prepareVideoForLocket(
     const thumbBuffer = fs.existsSync(thumbPath) ? fs.readFileSync(thumbPath) : null;
 
     // 3. Transcode whenever trimmed, custom-framed, >= 5.6MB, or non-MP4
+    // Uses -threads 1 -preset ultrafast so Render Free (512MB RAM / 0.1 CPU) never OOMs or times out
     const isMp4 = mimetype === 'video/mp4' && inExt === '.mp4';
-    const needsTranscode =
-      inputBuffer.length >= 5_600_000 || !isMp4 || isTrimmed || hasCustomFrame;
-    let videoBuffer = inputBuffer;
+    const needsTranscode = inputSize >= 5_600_000 || !isMp4 || isTrimmed || hasCustomFrame;
+    let videoBuffer = null;
 
     const encodePass = async (scaleDim, targetBytes, fpsCap, audioBitrate) => {
       const totalKbps = Math.floor((targetBytes * 8) / Math.max(clipDuration, 1) / 1000);
       const aKbps = hasAudio ? audioBitrate : 0;
-      const vKbps = Math.max(120, Math.min(3200, Math.floor(totalKbps * 0.88 - aKbps)));
+      const vKbps = Math.max(120, Math.min(2600, Math.floor(totalKbps * 0.86 - aKbps)));
       const vf = buildVideoFrameFilter({ dim: scaleDim, zoom, panX, panY, fitMode });
 
-      const args = ['-y'];
+      const args = ['-y', '-threads', '1'];
       if (trimStart > 0.02) args.push('-ss', trimStart.toFixed(2));
       args.push('-i', inPath);
       if (isTrimmed) args.push('-t', clipDuration.toFixed(2));
@@ -1693,7 +1718,7 @@ async function prepareVideoForLocket(
         '-c:v',
         'libx264',
         '-preset',
-        'veryfast',
+        'ultrafast',
         '-pix_fmt',
         'yuv420p',
         '-b:v',
@@ -1718,27 +1743,28 @@ async function prepareVideoForLocket(
       if (enc.code === 0 && fs.existsSync(outPath)) {
         return fs.readFileSync(outPath);
       }
-      return null;
+      throw new Error(`FFmpeg encode failed (code=${enc.code}): ${enc.stderr.slice(-220)}`);
     };
 
     if (needsTranscode) {
-      const pass1 = await encodePass(
-        clipDuration > 45 ? 540 : 720,
-        5_100_000,
-        clipDuration > 60 ? 24 : 30,
-        clipDuration > 60 ? 64 : 96
+      const dim1 = clipDuration > 25 ? 480 : 540;
+      videoBuffer = await encodePass(
+        dim1,
+        4_900_000,
+        clipDuration > 30 ? 24 : 30,
+        clipDuration > 40 ? 64 : 96
       );
-      if (pass1) videoBuffer = pass1;
 
       if (videoBuffer.length >= LOCKET_MAX_VIDEO_BYTES) {
-        const pass2 = await encodePass(480, 4_200_000, 24, 48);
-        if (pass2) videoBuffer = pass2;
+        videoBuffer = await encodePass(420, 3_900_000, 24, 48);
       }
+    } else {
+      videoBuffer = fs.readFileSync(inPath);
     }
 
-    return { videoBuffer, thumbBuffer, duration: clipDuration };
+    return { videoBuffer, thumbBuffer, duration: clipDuration, inputSize };
   } finally {
-    for (const p of [inPath, thumbPath, outPath]) {
+    for (const p of [thumbPath, outPath]) {
       if (fs.existsSync(p)) {
         try {
           fs.unlinkSync(p);
@@ -1752,57 +1778,85 @@ async function prepareVideoForLocket(
 
 app.post(
   '/api/locket/upload',
-  upload.fields([
+  locketDiskUpload.fields([
     { name: 'media', maxCount: 1 },
     { name: 'thumbnail', maxCount: 1 },
   ]),
   asyncHandler(async (req, res) => {
     const mediaFile = req.files?.media?.[0];
     const thumbFile = req.files?.thumbnail?.[0] || null;
-    if (!mediaFile) return res.status(400).json({ error: 'Thiếu file ảnh/video để đẩy lên Locket.' });
-    const idToken = String(req.body.idToken || '').trim();
-    const localId = String(req.body.localId || '').trim();
-    const caption = String(req.body.caption || '').trim().slice(0, 120);
-    const captionStyle = String(req.body.captionStyle || 'gold').trim();
-    const appCheckToken = String(req.body.appCheckToken || '').trim();
-    const isPrivate = req.body.isPrivate === 'true' || req.body.isPrivate === true;
-    if (!idToken || !localId) {
-      return res.status(401).json({ error: 'Thiếu idToken hoặc localId của tài khoản Locket.' });
-    }
-
-    let customOverlay = null;
-    if (req.body.overlayJson) {
-      try {
-        customOverlay = JSON.parse(req.body.overlayJson);
-      } catch {
-        customOverlay = null;
-      }
-    }
-
-    let recipients = [];
-    if (req.body.recipients) {
-      try {
-        const parsed = JSON.parse(req.body.recipients);
-        if (Array.isArray(parsed)) {
-          recipients = parsed.filter((r) => r && r !== 'all');
+    const cleanupUploadedTmp = () => {
+      for (const f of [mediaFile, thumbFile]) {
+        if (f?.path && fs.existsSync(f.path)) {
+          try {
+            fs.unlinkSync(f.path);
+          } catch {
+            // ignore
+          }
         }
-      } catch {
-        recipients = [];
       }
+    };
+
+    if (!mediaFile) {
+      return res.status(400).json({ error: 'Thiếu file ảnh/video để đẩy lên Locket.' });
     }
 
+    const t0 = Date.now();
     const isVideo = mediaFile.mimetype.startsWith('video/');
-    let thumbnailPublicUrl = '';
-    let videoPublicUrl = '';
-    const bucketErrors = [];
+    const diag = {
+      type: isVideo ? 'video' : 'image',
+      mime: mediaFile.mimetype,
+      rawBytes: mediaFile.size,
+      fitMode: req.body.fitMode || 'fill',
+      trim: isVideo ? `${req.body.trimStart || 0}-${req.body.trimEnd || 'end'}` : null,
+      stage: 'init',
+    };
 
-    if (isVideo) {
-      // Auto-compress to <6MB 1:1 H.264 MP4 + extract guaranteed WebP thumbnail via FFmpeg
-      let finalVideoBuf = mediaFile.buffer;
-      let finalThumbBuf = thumbFile?.buffer || null;
-      try {
-        const prep = await prepareVideoForLocket(
-          mediaFile.buffer,
+    try {
+      const idToken = String(req.body.idToken || '').trim();
+      const localId = String(req.body.localId || '').trim();
+      const caption = String(req.body.caption || '').trim().slice(0, 120);
+      const captionStyle = String(req.body.captionStyle || 'gold').trim();
+      const appCheckToken = String(req.body.appCheckToken || '').trim();
+      const isPrivate = req.body.isPrivate === 'true' || req.body.isPrivate === true;
+      if (!idToken || !localId) {
+        diag.stage = 'auth_missing';
+        recordUploadDiag({ ...diag, ok: false, ms: Date.now() - t0 });
+        return res.status(401).json({ error: 'Thiếu idToken hoặc localId của tài khoản Locket.' });
+      }
+
+      let customOverlay = null;
+      if (req.body.overlayJson) {
+        try {
+          customOverlay = JSON.parse(req.body.overlayJson);
+        } catch {
+          customOverlay = null;
+        }
+      }
+
+      let recipients = [];
+      if (req.body.recipients) {
+        try {
+          const parsed = JSON.parse(req.body.recipients);
+          if (Array.isArray(parsed)) {
+            recipients = parsed.filter((r) => r && r !== 'all');
+          }
+        } catch {
+          recipients = [];
+        }
+      }
+
+      let thumbnailPublicUrl = '';
+      let videoPublicUrl = '';
+      const bucketErrors = [];
+
+      if (isVideo) {
+        diag.stage = 'ffmpeg';
+        let finalVideoBuf = null;
+        let finalThumbBuf = thumbFile?.path && fs.existsSync(thumbFile.path) ? fs.readFileSync(thumbFile.path) : null;
+
+        const prep = await prepareVideoForLocketFromFile(
+          mediaFile.path,
           mediaFile.originalname,
           mediaFile.mimetype,
           {
@@ -1816,144 +1870,156 @@ app.post(
         );
         finalVideoBuf = prep.videoBuffer;
         if (prep.thumbBuffer) finalThumbBuf = prep.thumbBuffer;
-      } catch (e) {
-        console.warn('[locket-gold] ffmpeg prep warning:', e.message);
-      }
+        diag.outBytes = finalVideoBuf.length;
+        diag.thumbBytes = finalThumbBuf?.length || 0;
 
-      if (finalVideoBuf.length >= 6_291_456) {
-        return res.status(413).json({
-          error: `Video sau khi nén vẫn còn ${(finalVideoBuf.length / 1024 / 1024).toFixed(2)} MB (vượt giới hạn 6 MB của Locket). Hãy chọn video ngắn hơn.`,
+        if (finalVideoBuf.length >= 6_291_456) {
+          diag.stage = 'too_large';
+          recordUploadDiag({ ...diag, ok: false, ms: Date.now() - t0 });
+          return res.status(413).json({
+            error: `Video sau khi nén vẫn còn ${(finalVideoBuf.length / 1024 / 1024).toFixed(2)} MB (vượt giới hạn 6 MB của Locket). Hãy cắt đoạn ngắn hơn.`,
+          });
+        }
+
+        diag.stage = 'upload_video';
+        const vidPath = `users/${localId}/moments/videos/${randomAlnum(20)}.mp4`;
+        const vidAttempt = await uploadToFirebaseStorage({
+          bucket: 'locket-video',
+          objectPath: vidPath,
+          buffer: finalVideoBuf,
+          contentType: 'video/mp4',
+          idToken,
+          localId,
+          appCheckToken,
         });
-      }
+        if (!vidAttempt.ok) {
+          bucketErrors.push(vidAttempt.error);
+        } else {
+          videoPublicUrl = vidAttempt.publicUrl;
+        }
 
-      // 1. Upload video to locket-video
-      const vidPath = `users/${localId}/moments/videos/${randomAlnum(20)}.mp4`;
-      const vidAttempt = await uploadToFirebaseStorage({
-        bucket: 'locket-video',
-        objectPath: vidPath,
-        buffer: finalVideoBuf,
-        contentType: 'video/mp4',
-        idToken,
-        localId,
-        appCheckToken,
-      });
-      if (!vidAttempt.ok) {
-        bucketErrors.push(vidAttempt.error);
+        if (finalThumbBuf && videoPublicUrl) {
+          diag.stage = 'upload_thumb';
+          const thumbPath = `users/${localId}/moments/thumbnails/${randomAlnum(20)}.webp`;
+          const thumbAttempt = await uploadToFirebaseStorage({
+            bucket: 'locket-img',
+            objectPath: thumbPath,
+            buffer: finalThumbBuf,
+            contentType: 'image/webp',
+            idToken,
+            localId,
+            appCheckToken,
+          });
+          if (thumbAttempt.ok) {
+            thumbnailPublicUrl = thumbAttempt.publicUrl;
+          } else {
+            bucketErrors.push(thumbAttempt.error);
+          }
+        }
+        if (!thumbnailPublicUrl && videoPublicUrl) {
+          const err = `Không trích/đẩy được ảnh thumbnail WebP cho video: ${bucketErrors.join(' | ')}`;
+          recordUploadDiag({ ...diag, ok: false, error: err.slice(0, 200), ms: Date.now() - t0 });
+          return res.status(502).json({ error: err });
+        }
       } else {
-        videoPublicUrl = vidAttempt.publicUrl;
-      }
-
-      // 2. Upload WebP thumbnail to locket-img (REQUIRED by Locket postMomentV2)
-      if (finalThumbBuf && videoPublicUrl) {
-        const thumbPath = `users/${localId}/moments/thumbnails/${randomAlnum(20)}.webp`;
-        const thumbAttempt = await uploadToFirebaseStorage({
+        diag.stage = 'upload_image';
+        const imgBuf = fs.readFileSync(mediaFile.path);
+        diag.outBytes = imgBuf.length;
+        const imgPath = `users/${localId}/moments/thumbnails/${randomAlnum(20)}.webp`;
+        const imgAttempt = await uploadToFirebaseStorage({
           bucket: 'locket-img',
-          objectPath: thumbPath,
-          buffer: finalThumbBuf,
+          objectPath: imgPath,
+          buffer: imgBuf,
           contentType: 'image/webp',
           idToken,
           localId,
           appCheckToken,
         });
-        if (thumbAttempt.ok) {
-          thumbnailPublicUrl = thumbAttempt.publicUrl;
+        if (imgAttempt.ok) {
+          thumbnailPublicUrl = imgAttempt.publicUrl;
         } else {
-          bucketErrors.push(thumbAttempt.error);
+          bucketErrors.push(imgAttempt.error);
         }
       }
-      if (!thumbnailPublicUrl && videoPublicUrl) {
-        return res.status(502).json({
-          error: `Không trích/đẩy được ảnh thumbnail WebP cho video: ${bucketErrors.join(' | ')}`,
-        });
+
+      if (!thumbnailPublicUrl) {
+        const claims = inspectJwtPayload(idToken);
+        const nowSec = Math.floor(Date.now() / 1000);
+        const tokenDiag = claims
+          ? ` [jwt aud=${claims.aud}, subMatch=${claims.sub === localId}, expIn=${(claims.exp || 0) - nowSec}s, hasAppCheck=${Boolean(appCheckToken)}]`
+          : ' [jwt=unparseable]';
+        const err = `Upload Firebase Storage thất bại: ${bucketErrors.join(' | ')}${tokenDiag}`;
+        recordUploadDiag({ ...diag, ok: false, error: err.slice(0, 220), ms: Date.now() - t0 });
+        return res.status(502).json({ error: err });
       }
-    } else {
-      const imgPath = `users/${localId}/moments/thumbnails/${randomAlnum(20)}.webp`;
-      const imgAttempt = await uploadToFirebaseStorage({
-        bucket: 'locket-img',
-        objectPath: imgPath,
-        buffer: mediaFile.buffer,
-        contentType: 'image/webp',
-        idToken,
-        localId,
-        appCheckToken,
-      });
-      if (imgAttempt.ok) {
-        thumbnailPublicUrl = imgAttempt.publicUrl;
-      } else {
-        bucketErrors.push(imgAttempt.error);
+
+      diag.stage = 'postMomentV2';
+      const md5 = `${crypto.randomBytes(16).toString('hex')}_${Math.floor(Date.now() / 1000)}`;
+      const postHeaders = {
+        ...LOCKET_HEADERS_BASE,
+        Authorization: `Bearer ${idToken}`,
+      };
+      if (appCheckToken) postHeaders['X-Firebase-AppCheck'] = appCheckToken;
+
+      const sentToAll = !isPrivate && recipients.length === 0;
+      const overlays = buildLocketOverlay(caption, captionStyle, customOverlay);
+
+      const postDataBody = {
+        thumbnail_url: thumbnailPublicUrl,
+        overlays,
+        sent_to_self_only: isPrivate,
+        sent_to_all: sentToAll,
+        recipients: isPrivate || sentToAll ? [] : recipients,
+        md5,
+        analytics: buildLocketAnalytics(localId),
+      };
+      if (caption && overlays.length === 0) {
+        postDataBody.caption = caption;
       }
-    }
+      if (videoPublicUrl) {
+        postDataBody.video_url = videoPublicUrl;
+      }
 
-    if (!thumbnailPublicUrl) {
-      const claims = inspectJwtPayload(idToken);
-      const nowSec = Math.floor(Date.now() / 1000);
-      const tokenDiag = claims
-        ? ` [jwt aud=${claims.aud}, subMatch=${claims.sub === localId}, expIn=${(claims.exp || 0) - nowSec}s, hasAppCheck=${Boolean(appCheckToken)}]`
-        : ' [jwt=unparseable]';
-      return res.status(502).json({
-        error: `Upload locket-img thất bại: ${bucketErrors.join(' | ')}${tokenDiag}`,
+      const postRes = await fetch('https://api.locketcamera.com/postMomentV2', {
+        method: 'POST',
+        headers: postHeaders,
+        body: JSON.stringify({ data: postDataBody }),
       });
-    }
+      const postText = await postRes.text().catch(() => '');
+      let postData = {};
+      try {
+        postData = postText ? JSON.parse(postText) : {};
+      } catch {
+        postData = {};
+      }
 
-    const md5 = `${crypto.randomBytes(16).toString('hex')}_${Math.floor(Date.now() / 1000)}`;
-    const postHeaders = {
-      ...LOCKET_HEADERS_BASE,
-      Authorization: `Bearer ${idToken}`,
-    };
-    if (appCheckToken) postHeaders['X-Firebase-AppCheck'] = appCheckToken;
+      const innerStatus = postData?.result?.status;
+      const innerErrors = postData?.result?.errors;
+      const hasInnerErr =
+        Boolean(postData?.error) ||
+        (typeof innerStatus === 'number' && innerStatus >= 400) ||
+        (Array.isArray(innerErrors) && innerErrors.length > 0);
 
-    const sentToAll = !isPrivate && recipients.length === 0;
-    const overlays = buildLocketOverlay(caption, captionStyle, customOverlay);
+      if (!postRes.ok || hasInnerErr) {
+        const err = `postMomentV2 bị từ chối (http=${postRes.status}, inner=${innerStatus || 'err'}): ${postText.slice(0, 320)}`;
+        recordUploadDiag({ ...diag, ok: false, error: err.slice(0, 220), ms: Date.now() - t0 });
+        return res.status(postRes.ok ? 400 : postRes.status).json({ error: err });
+      }
 
-    const postDataBody = {
-      thumbnail_url: thumbnailPublicUrl,
-      overlays,
-      sent_to_self_only: isPrivate,
-      sent_to_all: sentToAll,
-      recipients: isPrivate || sentToAll ? [] : recipients,
-      md5,
-      analytics: buildLocketAnalytics(localId),
-    };
-    if (caption && overlays.length === 0) {
-      postDataBody.caption = caption;
-    }
-    if (videoPublicUrl) {
-      postDataBody.video_url = videoPublicUrl;
-    }
-
-    const postRes = await fetch('https://api.locketcamera.com/postMomentV2', {
-      method: 'POST',
-      headers: postHeaders,
-      body: JSON.stringify({ data: postDataBody }),
-    });
-    const postText = await postRes.text().catch(() => '');
-    let postData = {};
-    try {
-      postData = postText ? JSON.parse(postText) : {};
-    } catch {
-      postData = {};
-    }
-
-    const innerStatus = postData?.result?.status;
-    const innerErrors = postData?.result?.errors;
-    const hasInnerErr =
-      Boolean(postData?.error) ||
-      (typeof innerStatus === 'number' && innerStatus >= 400) ||
-      (Array.isArray(innerErrors) && innerErrors.length > 0);
-
-    if (!postRes.ok || hasInnerErr) {
-      return res.status(postRes.ok ? 400 : postRes.status).json({
-        error: `postMomentV2 bị từ chối (http=${postRes.status}, inner=${innerStatus || 'err'}): ${postText.slice(0, 320)}`,
+      recordUploadDiag({ ...diag, ok: true, http: postRes.status, ms: Date.now() - t0 });
+      res.status(201).json({
+        ok: true,
+        bucket: isVideo ? 'locket-video' : 'locket-img',
+        mediaUrl: videoPublicUrl || thumbnailPublicUrl,
+        thumbnailUrl: thumbnailPublicUrl,
+        locketResult: postData.result || postData,
       });
+    } catch (err) {
+      recordUploadDiag({ ...diag, ok: false, error: String(err.message || err).slice(0, 220), ms: Date.now() - t0 });
+      throw err;
+    } finally {
+      cleanupUploadedTmp();
     }
-
-    res.status(201).json({
-      ok: true,
-      bucket: isVideo ? 'locket-video' : 'locket-img',
-      mediaUrl: videoPublicUrl || thumbnailPublicUrl,
-      thumbnailUrl: thumbnailPublicUrl,
-      locketResult: postData.result || postData,
-    });
   })
 );
 
