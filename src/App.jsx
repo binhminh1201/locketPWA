@@ -552,6 +552,7 @@ export default function App() {
       await api.locketDelete({
         idToken: sess.idToken,
         momentUid,
+        ownerUid: sess.localId,
         appCheckToken: sess.appCheckToken || undefined,
       });
       setLkFeed((prev) => prev.filter((m) => m.id !== momentUid));
