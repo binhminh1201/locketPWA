@@ -168,6 +168,14 @@ export default function App() {
   const [lkAuthLoading, setLkAuthLoading] = useState(false);
   const [lkFeed, setLkFeed] = useState([]);
   const [lkFeedLoading, setLkFeedLoading] = useState(false);
+  const [lkSyncToken, setLkSyncToken] = useState('');
+  const [lkHasMore, setLkHasMore] = useState(false);
+  const [lkFriends, setLkFriends] = useState([]);
+  const [lkSelf, setLkSelf] = useState(null);
+  const [lkFriendsLoading, setLkFriendsLoading] = useState(false);
+  const [lkSelectedRecipients, setLkSelectedRecipients] = useState(['all']);
+  const [feedSource, setFeedSource] = useState(() => (loadLocketSession() ? 'locket' : 'pwa')); // 'locket' | 'pwa'
+  const [lkFeedFilter, setLkFeedFilter] = useState('all');
 
   function showToast(msg) {
     setToast(msg);
@@ -212,6 +220,13 @@ export default function App() {
   useEffect(() => {
     if (me) loadMoments(feedAuthor);
   }, [me, feedAuthor]);
+
+  useEffect(() => {
+    if (me && locketSession) {
+      setFeedSource('locket');
+      syncLocketAll(locketSession);
+    }
+  }, [me, locketSession?.localId]);
 
   // Camera lifecycle
   useEffect(() => {
@@ -280,8 +295,10 @@ export default function App() {
       setLocketSession(session);
       saveLocketSession(session);
       setSyncToLocket(true);
+      setFeedSource('locket');
       setLkPassword('');
       await loadSession();
+      syncLocketAll(session);
       showToast(`Chào mừng ${res.locket.displayName}! Đã đồng bộ Locket gốc.`);
     } catch (err) {
       if (err.message.includes('LOCKET_FIREBASE_API_KEY')) {
@@ -433,9 +450,10 @@ export default function App() {
       };
       setLocketSession(session);
       saveLocketSession(session);
+      setFeedSource('locket');
       setLkPassword('');
       showToast(`Đã kết nối Locket gốc (${session.email})!`);
-      loadLocketFeed(session);
+      syncLocketAll(session);
     } catch (err) {
       showToast(err.message);
     } finally {
@@ -447,24 +465,111 @@ export default function App() {
     setLocketSession(null);
     saveLocketSession(null);
     setLkFeed([]);
+    setLkFriends([]);
+    setLkSelf(null);
+    setFeedSource('pwa');
     showToast('Đã ngắt kết nối Locket gốc.');
   }
 
-  async function loadLocketFeed(explicitSession = null) {
+  async function loadLocketFriends(explicitSession = null, extraUids = []) {
     const sess = explicitSession || (await ensureFreshLocketSession());
     if (!sess) return;
+    setLkFriendsLoading(true);
+    try {
+      const res = await api.locketFriends({
+        idToken: sess.idToken,
+        localId: sess.localId,
+        appCheckToken: sess.appCheckToken || undefined,
+        extraUids,
+      });
+      setLkFriends(res.friends || []);
+      if (res.self) setLkSelf(res.self);
+    } catch (err) {
+      showToast(`Bạn bè Locket: ${err.message}`);
+    } finally {
+      setLkFriendsLoading(false);
+    }
+  }
+
+  async function loadLocketFeed(explicitSession = null, { append = false } = {}) {
+    const sess = explicitSession || (await ensureFreshLocketSession());
+    if (!sess) return [];
     setLkFeedLoading(true);
     try {
       const res = await api.locketFeed({
         idToken: sess.idToken,
+        localId: sess.localId,
         appCheckToken: sess.appCheckToken || undefined,
+        syncToken: append ? lkSyncToken : undefined,
+        lastFetch: append ? undefined : 1,
       });
-      setLkFeed(res.moments || []);
+      const incoming = res.moments || [];
+      setLkFeed((prev) => {
+        if (!append) return incoming;
+        const seen = new Set(prev.map((x) => x.id));
+        return [...prev, ...incoming.filter((x) => !seen.has(x.id))];
+      });
+      setLkSyncToken(res.syncToken || '');
+      setLkHasMore(Boolean(res.hasMore));
+      return incoming;
     } catch (err) {
       showToast(`Locket gốc: ${err.message}`);
+      return [];
     } finally {
       setLkFeedLoading(false);
     }
+  }
+
+  async function syncLocketAll(explicitSession = null) {
+    const sess = explicitSession || (await ensureFreshLocketSession());
+    if (!sess) return;
+    const momentsList = await loadLocketFeed(sess, { append: false });
+    const discoveredUids = [...new Set(momentsList.map((m) => m.user).filter(Boolean))];
+    await loadLocketFriends(sess, discoveredUids);
+  }
+
+  async function handleLocketReact(momentUid, emoji) {
+    const sess = await ensureFreshLocketSession();
+    if (!sess) return;
+    try {
+      await api.locketReact({
+        idToken: sess.idToken,
+        momentUid,
+        reaction: emoji,
+        appCheckToken: sess.appCheckToken || undefined,
+      });
+      showToast(`Đã gửi ${emoji} lên Locket gốc!`);
+    } catch (err) {
+      showToast(err.message);
+    }
+  }
+
+  async function handleLocketDelete(momentUid) {
+    const sess = await ensureFreshLocketSession();
+    if (!sess) return;
+    try {
+      await api.locketDelete({
+        idToken: sess.idToken,
+        momentUid,
+        appCheckToken: sess.appCheckToken || undefined,
+      });
+      setLkFeed((prev) => prev.filter((m) => m.id !== momentUid));
+      showToast('Đã xóa khoảnh khắc khỏi Locket gốc.');
+    } catch (err) {
+      showToast(err.message);
+    }
+  }
+
+  function toggleLkRecipient(uid) {
+    if (uid === 'all') {
+      setLkSelectedRecipients(['all']);
+      return;
+    }
+    setLkSelectedRecipients((prev) => {
+      const cleaned = prev.filter((x) => x !== 'all');
+      const next = cleaned.includes(uid) ? cleaned.filter((x) => x !== uid) : [...cleaned, uid];
+      return next.length === 0 ? ['all'] : next;
+    });
   }
 
   async function handlePublishMoment() {
@@ -513,6 +618,8 @@ export default function App() {
           lkForm.append('idToken', fresh.idToken);
           lkForm.append('localId', fresh.localId);
           lkForm.append('caption', caption);
+          lkForm.append('captionStyle', captionStyleId);
+          lkForm.append('recipients', JSON.stringify(lkSelectedRecipients));
           if (fresh.appCheckToken) lkForm.append('appCheckToken', fresh.appCheckToken);
           await api.locketUpload(lkForm);
           locketSynced = true;
@@ -523,12 +630,17 @@ export default function App() {
 
       clearDraft();
       await loadMoments('all');
+      if (locketSynced) {
+        await loadLocketFeed(null, { append: false });
+        setFeedSource('locket');
+        setLkFeedFilter('all');
+      }
       setFeedAuthor('all');
       setTab('feed');
       if (locketSynced) {
-        showToast('Đã gửi lên PWA + đồng bộ lên Locket gốc!');
+        showToast('Đã đăng lên Locket gốc + cập nhật Widget!');
       } else if (locketErrMsg) {
-        showToast(`Đã lưu PWA, nhưng Locket gốc lỗi: ${locketErrMsg}`);
+        showToast(`Lỗi đẩy Locket gốc: ${locketErrMsg}`);
       } else {
         showToast('Đã gửi khoảnh khắc + cập nhật Widget!');
       }
@@ -1167,27 +1279,54 @@ export default function App() {
 
                 <div>
                   <div className="section-label" style={{ marginBottom: 6 }}>
-                    Gửi tới
+                    {locketSession && syncToLocket
+                      ? `Gửi tới bạn bè Locket gốc (${lkFriends.length})`
+                      : `Gửi tới (${friends.length})`}
                   </div>
-                  <div className="chip-row">
-                    <button
-                      type="button"
-                      className={`chip ${selectedRecipients.includes('all') ? 'active' : ''}`}
-                      onClick={() => toggleRecipient('all')}
-                    >
-                      Tất cả ({friends.length})
-                    </button>
-                    {friends.map((f) => (
+                  {locketSession && syncToLocket ? (
+                    <div className="chip-row">
                       <button
-                        key={f.id}
                         type="button"
-                        className={`chip ${selectedRecipients.includes(f.id) ? 'active' : ''}`}
-                        onClick={() => toggleRecipient(f.id)}
+                        className={`chip ${lkSelectedRecipients.includes('all') ? 'active' : ''}`}
+                        onClick={() => toggleLkRecipient('all')}
                       >
-                        {f.avatarEmoji} {f.displayName}
+                        Tất cả ({lkFriends.length})
                       </button>
-                    ))}
-                  </div>
+                      {lkFriends.map((f) => (
+                        <button
+                          key={f.uid}
+                          type="button"
+                          className={`chip ${lkSelectedRecipients.includes(f.uid) ? 'active' : ''}`}
+                          onClick={() => toggleLkRecipient(f.uid)}
+                        >
+                          {f.profilePictureUrl && (
+                            <img src={f.profilePictureUrl} alt="" className="chip-avatar" />
+                          )}
+                          {f.displayName}
+                        </button>
+                      ))}
+                    </div>
+                  ) : (
+                    <div className="chip-row">
+                      <button
+                        type="button"
+                        className={`chip ${selectedRecipients.includes('all') ? 'active' : ''}`}
+                        onClick={() => toggleRecipient('all')}
+                      >
+                        Tất cả ({friends.length})
+                      </button>
+                      {friends.map((f) => (
+                        <button
+                          key={f.id}
+                          type="button"
+                          className={`chip ${selectedRecipients.includes(f.id) ? 'active' : ''}`}
+                          onClick={() => toggleRecipient(f.id)}
+                        >
+                          {f.avatarEmoji} {f.displayName}
+                        </button>
+                      ))}
+                    </div>
+                  )}
                 </div>
 
                 {locketSession ? (
@@ -1238,165 +1377,398 @@ export default function App() {
         {/* === TAB 2: FEED & UNLIMITED HISTORY GRID === */}
         {tab === 'feed' && (
           <>
-            <div className="row-between">
-              <div className="chip-row" style={{ flex: 1 }}>
+            {locketSession && (
+              <div className="row" style={{ gap: 8 }}>
                 <button
-                  className={`chip ${feedAuthor === 'all' ? 'active' : ''}`}
-                  onClick={() => setFeedAuthor('all')}
+                  className={`chip ${feedSource === 'locket' ? 'active' : ''}`}
+                  style={{ flex: 1 }}
+                  onClick={() => setFeedSource('locket')}
                 >
-                  Tất cả
+                  Locket gốc ({lkFeed.length})
                 </button>
                 <button
-                  className={`chip ${feedAuthor === me.id ? 'active' : ''}`}
-                  onClick={() => setFeedAuthor(me.id)}
+                  className={`chip ${feedSource === 'pwa' ? 'active' : ''}`}
+                  style={{ flex: 1 }}
+                  onClick={() => setFeedSource('pwa')}
                 >
-                  Của tôi
+                  Kho PWA ({moments.length})
                 </button>
-                {friends.map((f) => (
-                  <button
-                    key={f.id}
-                    className={`chip ${feedAuthor === f.id ? 'active' : ''}`}
-                    onClick={() => setFeedAuthor(f.id)}
-                  >
-                    {f.avatarEmoji} {f.displayName}
-                  </button>
-                ))}
               </div>
-              <button
-                className="icon-btn"
-                onClick={() => setFeedMode((m) => (m === 'stream' ? 'grid' : 'stream'))}
-                title="Đổi chế độ xem Lưới / Stream"
-              >
-                {feedMode === 'stream' ? <Grid3X3 size={18} /> : <Layers size={18} />}
-              </button>
-              <button className="icon-btn" onClick={() => loadMoments(feedAuthor)} title="Tải lại">
-                <RefreshCw size={17} />
-              </button>
-            </div>
+            )}
 
-            {loadingFeed && moments.length === 0 ? (
-              <div className="panel" style={{ textAlign: 'center', color: '#9a9aa6' }}>
-                Đang tải khoảnh khắc...
-              </div>
-            ) : moments.length === 0 ? (
-              <div className="panel" style={{ textAlign: 'center', padding: 28 }}>
-                <div style={{ fontSize: 32, marginBottom: 8 }}>📸</div>
-                <div style={{ fontWeight: 700, marginBottom: 6 }}>Chưa có khoảnh khắc nào</div>
-                <div style={{ color: '#9a9aa6', fontSize: 13, marginBottom: 14 }}>
-                  Chụp hoặc chọn ảnh tùy biến từ thư viện để đăng bài đầu tiên.
-                </div>
-                <button className="btn-gold" onClick={() => setTab('studio')}>
-                  <Camera size={18} /> Mở Studio
-                </button>
-              </div>
-            ) : feedMode === 'grid' ? (
-              <div className="history-grid">
-                {moments.map((m) => (
-                  <div
-                    key={m.id}
-                    className="grid-tile"
-                    onClick={() => setFeedMode('stream')}
-                    title={m.caption || m.authorName}
-                  >
-                    {m.mediaType === 'video' ? (
-                      <video src={m.mediaUrl} muted playsInline />
-                    ) : (
-                      <img src={m.mediaUrl} alt={m.caption || 'moment'} loading="lazy" />
-                    )}
+            {feedSource === 'locket' && locketSession ? (
+              <>
+                <div className="row-between">
+                  <div className="chip-row" style={{ flex: 1 }}>
+                    <button
+                      className={`chip ${lkFeedFilter === 'all' ? 'active' : ''}`}
+                      onClick={() => setLkFeedFilter('all')}
+                    >
+                      Tất cả
+                    </button>
+                    <button
+                      className={`chip ${lkFeedFilter === locketSession.localId ? 'active' : ''}`}
+                      onClick={() => setLkFeedFilter(locketSession.localId)}
+                    >
+                      Của tôi
+                    </button>
+                    {lkFriends.map((f) => (
+                      <button
+                        key={f.uid}
+                        className={`chip ${lkFeedFilter === f.uid ? 'active' : ''}`}
+                        onClick={() => setLkFeedFilter(f.uid)}
+                      >
+                        {f.profilePictureUrl && (
+                          <img src={f.profilePictureUrl} alt="" className="chip-avatar" />
+                        )}
+                        {f.displayName}
+                      </button>
+                    ))}
                   </div>
-                ))}
-              </div>
-            ) : (
-              <div>
-                {moments.map((m) => {
-                  const styleObj =
-                    CAPTION_STYLES.find((s) => s.id === m.captionStyle) || CAPTION_STYLES[0];
-                  return (
-                    <article key={m.id} className="moment-card">
-                      <div className="moment-meta">
-                        <div className="author-pill">
-                          <span className="avatar-circle">{m.authorAvatar}</span>
-                          <div>
-                            <div>{m.authorName}</div>
-                            <div style={{ fontSize: 11, color: '#9a9aa6', fontWeight: 500 }}>
-                              {formatRelativeTime(m.createdAt)}
+                  <button
+                    className="icon-btn"
+                    onClick={() => setFeedMode((m) => (m === 'stream' ? 'grid' : 'stream'))}
+                    title="Đổi chế độ xem Lưới / Stream"
+                  >
+                    {feedMode === 'stream' ? <Grid3X3 size={18} /> : <Layers size={18} />}
+                  </button>
+                  <button
+                    className="icon-btn"
+                    onClick={() => syncLocketAll()}
+                    title="Tải lại Locket gốc"
+                  >
+                    <RefreshCw size={17} />
+                  </button>
+                </div>
+
+                {(() => {
+                  const filteredLk =
+                    lkFeedFilter === 'all'
+                      ? lkFeed
+                      : lkFeed.filter((m) => m.user === lkFeedFilter);
+
+                  if (lkFeedLoading && filteredLk.length === 0) {
+                    return (
+                      <div className="panel" style={{ textAlign: 'center', color: '#9a9aa6' }}>
+                        Đang tải ảnh & lịch sử từ Locket gốc...
+                      </div>
+                    );
+                  }
+                  if (filteredLk.length === 0) {
+                    return (
+                      <div className="panel" style={{ textAlign: 'center', padding: 26 }}>
+                        <div style={{ fontSize: 30, marginBottom: 8 }}>💛</div>
+                        <div style={{ fontWeight: 700, marginBottom: 6 }}>
+                          Chưa có ảnh nào trong bộ lọc này
+                        </div>
+                        <button className="btn-gold" onClick={() => syncLocketAll()}>
+                          <RefreshCw size={16} /> Đồng bộ lại Locket gốc
+                        </button>
+                      </div>
+                    );
+                  }
+                  if (feedMode === 'grid') {
+                    return (
+                      <>
+                        <div className="history-grid">
+                          {filteredLk.map((m) => (
+                            <div
+                              key={m.id}
+                              className="grid-tile"
+                              onClick={() => setFeedMode('stream')}
+                              title={m.caption || m.authorName}
+                            >
+                              {m.videoUrl ? (
+                                <video src={m.videoUrl} poster={m.thumbnailUrl} muted playsInline />
+                              ) : (
+                                <img src={m.thumbnailUrl} alt={m.caption || 'Locket'} loading="lazy" />
+                              )}
                             </div>
-                          </div>
-                        </div>
-                        <div className="row">
-                          <a
-                            href={m.mediaUrl}
-                            download
-                            className="icon-btn"
-                            title="Tải ảnh gốc"
-                            style={{ textDecoration: 'none' }}
-                          >
-                            <Download size={16} />
-                          </a>
-                          {m.isOwner && (
-                            <button
-                              className="icon-btn"
-                              onClick={() => handleDelete(m.id)}
-                              title="Xóa"
-                            >
-                              <Trash2 size={16} color="#ff4d4f" />
-                            </button>
-                          )}
-                        </div>
-                      </div>
-
-                      <div className="squircle-frame">
-                        {m.mediaType === 'video' ? (
-                          <video
-                            src={m.mediaUrl}
-                            controls
-                            playsInline
-                            className="squircle-media"
-                          />
-                        ) : (
-                          <img
-                            src={m.mediaUrl}
-                            alt={m.caption || 'Locket'}
-                            className="squircle-media"
-                            loading="lazy"
-                          />
-                        )}
-                        {m.mediaType === 'video' && m.caption && (
-                          <div
-                            className="overlay-caption"
-                            style={{
-                              background: styleObj.bg,
-                              color: styleObj.fg,
-                              border: `1px solid ${styleObj.border}`,
-                            }}
-                          >
-                            {m.caption}
-                          </div>
-                        )}
-                      </div>
-
-                      <div className="react-bar">
-                        <div className="row" style={{ gap: 2 }}>
-                          {QUICK_REACTIONS.map((em) => (
-                            <button
-                              key={em}
-                              className="react-btn"
-                              onClick={() => handleReact(m.id, em)}
-                            >
-                              {em}
-                            </button>
                           ))}
                         </div>
-                        {m.reactions?.length > 0 && (
-                          <div style={{ fontSize: 12, color: '#ffe066', fontWeight: 700, paddingRight: 8 }}>
-                            {m.reactions.slice(-3).map((r) => r.emoji).join(' ')} {m.reactions.length}
+                        {lkHasMore && (
+                          <button
+                            className="btn-secondary"
+                            disabled={lkFeedLoading}
+                            onClick={() => loadLocketFeed(null, { append: true })}
+                          >
+                            {lkFeedLoading ? 'Đang tải thêm...' : 'Tải thêm ảnh cũ từ Locket gốc'}
+                          </button>
+                        )}
+                      </>
+                    );
+                  }
+                  return (
+                    <div>
+                      {filteredLk.map((m) => (
+                        <article key={m.id} className="moment-card">
+                          <div className="moment-meta">
+                            <div className="author-pill">
+                              <span className="avatar-circle">
+                                {m.authorAvatarUrl ? (
+                                  <img src={m.authorAvatarUrl} alt={m.authorName} />
+                                ) : (
+                                  '💛'
+                                )}
+                              </span>
+                              <div>
+                                <div>{m.authorName}</div>
+                                <div style={{ fontSize: 11, color: '#9a9aa6', fontWeight: 500 }}>
+                                  {formatRelativeTime(m.createdAt)}
+                                </div>
+                              </div>
+                            </div>
+                            <div className="row">
+                              {(m.videoUrl || m.thumbnailUrl) && (
+                                <a
+                                  href={m.videoUrl || m.thumbnailUrl}
+                                  target="_blank"
+                                  rel="noreferrer"
+                                  className="icon-btn"
+                                  title="Tải ảnh/video gốc"
+                                >
+                                  <Download size={16} />
+                                </a>
+                              )}
+                              {m.isOwner && (
+                                <button
+                                  className="icon-btn"
+                                  onClick={() => handleLocketDelete(m.id)}
+                                  title="Xóa khỏi Locket gốc"
+                                >
+                                  <Trash2 size={16} color="#ff4d4f" />
+                                </button>
+                              )}
+                            </div>
                           </div>
+
+                          <div className="squircle-frame">
+                            {m.videoUrl ? (
+                              <video
+                                src={m.videoUrl}
+                                poster={m.thumbnailUrl}
+                                controls
+                                playsInline
+                                className="squircle-media"
+                              />
+                            ) : (
+                              <img
+                                src={m.thumbnailUrl}
+                                alt={m.caption || 'Locket'}
+                                className="squircle-media"
+                                loading="lazy"
+                              />
+                            )}
+                            {m.caption && (
+                              <div
+                                className="overlay-caption"
+                                style={{
+                                  background: 'rgba(18, 18, 22, 0.78)',
+                                  color: '#FFFFFF',
+                                  border: '1px solid rgba(255,255,255,0.2)',
+                                }}
+                              >
+                                {m.caption}
+                              </div>
+                            )}
+                          </div>
+
+                          <div className="react-bar">
+                            <div className="row" style={{ gap: 2 }}>
+                              {QUICK_REACTIONS.map((em) => (
+                                <button
+                                  key={em}
+                                  className="react-btn"
+                                  onClick={() => handleLocketReact(m.id, em)}
+                                >
+                                  {em}
+                                </button>
+                              ))}
+                            </div>
+                            <div style={{ fontSize: 11, color: '#9a9aa6', paddingRight: 10 }}>
+                              Gửi reaction tới Locket gốc
+                            </div>
+                          </div>
+                        </article>
+                      ))}
+
+                      {lkHasMore && (
+                        <button
+                          className="btn-secondary"
+                          style={{ width: '100%' }}
+                          disabled={lkFeedLoading}
+                          onClick={() => loadLocketFeed(null, { append: true })}
+                        >
+                          {lkFeedLoading ? 'Đang tải thêm...' : 'Tải thêm ảnh cũ từ Locket gốc'}
+                        </button>
+                      )}
+                    </div>
+                  );
+                })()}
+              </>
+            ) : (
+              <>
+                <div className="row-between">
+                  <div className="chip-row" style={{ flex: 1 }}>
+                    <button
+                      className={`chip ${feedAuthor === 'all' ? 'active' : ''}`}
+                      onClick={() => setFeedAuthor('all')}
+                    >
+                      Tất cả
+                    </button>
+                    <button
+                      className={`chip ${feedAuthor === me.id ? 'active' : ''}`}
+                      onClick={() => setFeedAuthor(me.id)}
+                    >
+                      Của tôi
+                    </button>
+                    {friends.map((f) => (
+                      <button
+                        key={f.id}
+                        className={`chip ${feedAuthor === f.id ? 'active' : ''}`}
+                        onClick={() => setFeedAuthor(f.id)}
+                      >
+                        {f.avatarEmoji} {f.displayName}
+                      </button>
+                    ))}
+                  </div>
+                  <button
+                    className="icon-btn"
+                    onClick={() => setFeedMode((m) => (m === 'stream' ? 'grid' : 'stream'))}
+                    title="Đổi chế độ xem Lưới / Stream"
+                  >
+                    {feedMode === 'stream' ? <Grid3X3 size={18} /> : <Layers size={18} />}
+                  </button>
+                  <button className="icon-btn" onClick={() => loadMoments(feedAuthor)} title="Tải lại">
+                    <RefreshCw size={17} />
+                  </button>
+                </div>
+
+                {loadingFeed && moments.length === 0 ? (
+                  <div className="panel" style={{ textAlign: 'center', color: '#9a9aa6' }}>
+                    Đang tải khoảnh khắc...
+                  </div>
+                ) : moments.length === 0 ? (
+                  <div className="panel" style={{ textAlign: 'center', padding: 28 }}>
+                    <div style={{ fontSize: 32, marginBottom: 8 }}>📸</div>
+                    <div style={{ fontWeight: 700, marginBottom: 6 }}>Chưa có khoảnh khắc nào</div>
+                    <div style={{ color: '#9a9aa6', fontSize: 13, marginBottom: 14 }}>
+                      Chụp hoặc chọn ảnh tùy biến từ thư viện để đăng bài đầu tiên.
+                    </div>
+                    <button className="btn-gold" onClick={() => setTab('studio')}>
+                      <Camera size={18} /> Mở Studio
+                    </button>
+                  </div>
+                ) : feedMode === 'grid' ? (
+                  <div className="history-grid">
+                    {moments.map((m) => (
+                      <div
+                        key={m.id}
+                        className="grid-tile"
+                        onClick={() => setFeedMode('stream')}
+                        title={m.caption || m.authorName}
+                      >
+                        {m.mediaType === 'video' ? (
+                          <video src={m.mediaUrl} muted playsInline />
+                        ) : (
+                          <img src={m.mediaUrl} alt={m.caption || 'moment'} loading="lazy" />
                         )}
                       </div>
-                    </article>
-                  );
-                })}
-              </div>
+                    ))}
+                  </div>
+                ) : (
+                  <div>
+                    {moments.map((m) => {
+                      const styleObj =
+                        CAPTION_STYLES.find((s) => s.id === m.captionStyle) || CAPTION_STYLES[0];
+                      return (
+                        <article key={m.id} className="moment-card">
+                          <div className="moment-meta">
+                            <div className="author-pill">
+                              <span className="avatar-circle">{m.authorAvatar}</span>
+                              <div>
+                                <div>{m.authorName}</div>
+                                <div style={{ fontSize: 11, color: '#9a9aa6', fontWeight: 500 }}>
+                                  {formatRelativeTime(m.createdAt)}
+                                </div>
+                              </div>
+                            </div>
+                            <div className="row">
+                              <a
+                                href={m.mediaUrl}
+                                download
+                                className="icon-btn"
+                                title="Tải ảnh gốc"
+                                style={{ textDecoration: 'none' }}
+                              >
+                                <Download size={16} />
+                              </a>
+                              {m.isOwner && (
+                                <button
+                                  className="icon-btn"
+                                  onClick={() => handleDelete(m.id)}
+                                  title="Xóa"
+                                >
+                                  <Trash2 size={16} color="#ff4d4f" />
+                                </button>
+                              )}
+                            </div>
+                          </div>
+
+                          <div className="squircle-frame">
+                            {m.mediaType === 'video' ? (
+                              <video
+                                src={m.mediaUrl}
+                                controls
+                                playsInline
+                                className="squircle-media"
+                              />
+                            ) : (
+                              <img
+                                src={m.mediaUrl}
+                                alt={m.caption || 'Locket'}
+                                className="squircle-media"
+                                loading="lazy"
+                              />
+                            )}
+                            {m.mediaType === 'video' && m.caption && (
+                              <div
+                                className="overlay-caption"
+                                style={{
+                                  background: styleObj.bg,
+                                  color: styleObj.fg,
+                                  border: `1px solid ${styleObj.border}`,
+                                }}
+                              >
+                                {m.caption}
+                              </div>
+                            )}
+                          </div>
+
+                          <div className="react-bar">
+                            <div className="row" style={{ gap: 2 }}>
+                              {QUICK_REACTIONS.map((em) => (
+                                <button
+                                  key={em}
+                                  className="react-btn"
+                                  onClick={() => handleReact(m.id, em)}
+                                >
+                                  {em}
+                                </button>
+                              ))}
+                            </div>
+                            {m.reactions?.length > 0 && (
+                              <div style={{ fontSize: 12, color: '#ffe066', fontWeight: 700, paddingRight: 8 }}>
+                                {m.reactions.slice(-3).map((r) => r.emoji).join(' ')} {m.reactions.length}
+                              </div>
+                            )}
+                          </div>
+                        </article>
+                      );
+                    })}
+                  </div>
+                )}
+              </>
             )}
           </>
         )}
@@ -1454,20 +1826,30 @@ export default function App() {
               <>
                 <div className="panel">
                   <div className="row-between">
-                    <div>
-                      <div className="section-label">Đã liên kết Locket gốc</div>
-                      <div style={{ fontWeight: 800, marginTop: 4 }} className="gold-text">
-                        {locketSession.email}
-                      </div>
-                      <div style={{ fontSize: 11, color: '#9a9aa6' }}>
-                        UID: {locketSession.localId}
+                    <div className="author-pill">
+                      <span className="avatar-circle">
+                        {lkSelf?.profilePictureUrl ? (
+                          <img src={lkSelf.profilePictureUrl} alt="" />
+                        ) : (
+                          '💛'
+                        )}
+                      </span>
+                      <div>
+                        <div className="section-label">Đã liên kết Locket gốc</div>
+                        <div style={{ fontWeight: 800, marginTop: 2 }} className="gold-text">
+                          {lkSelf?.displayName || locketSession.email}
+                        </div>
+                        <div style={{ fontSize: 11, color: '#9a9aa6' }}>
+                          {lkSelf?.username ? `@${lkSelf.username} · ` : ''}
+                          {locketSession.email}
+                        </div>
                       </div>
                     </div>
                     <div className="row">
                       <button
                         className="icon-btn"
-                        onClick={() => loadLocketFeed()}
-                        title="Tải lại feed Locket gốc"
+                        onClick={() => syncLocketAll()}
+                        title="Đồng bộ bạn bè & feed Locket gốc"
                       >
                         <RefreshCw size={16} />
                       </button>
@@ -1480,72 +1862,76 @@ export default function App() {
                       </button>
                     </div>
                   </div>
-                  <div style={{ fontSize: 12.5, color: '#c4c4d0' }}>
-                    Mọi ảnh mày chỉnh trong tab <b>Studio</b> (chọn thư viện, filter, zoom, caption Gold) sẽ tự đẩy thẳng lên Locket gốc khi bật nút đồng bộ.
-                  </div>
                 </div>
 
-                {lkFeedLoading && lkFeed.length === 0 ? (
-                  <div className="panel" style={{ textAlign: 'center', color: '#9a9aa6' }}>
-                    Đang tải ảnh từ Locket gốc...
-                  </div>
-                ) : lkFeed.length === 0 ? (
-                  <div className="panel" style={{ textAlign: 'center', padding: 24 }}>
-                    <div style={{ color: '#9a9aa6', fontSize: 13, marginBottom: 12 }}>
-                      Bấm tải lại để lấy danh sách ảnh mới nhất từ Locket gốc.
+                <div className="panel">
+                  <div className="row-between">
+                    <div className="section-label">
+                      Danh sách bạn bè Locket gốc ({lkFriends.length})
                     </div>
-                    <button className="btn-gold" onClick={() => loadLocketFeed()}>
-                      <RefreshCw size={16} /> Tải Feed Locket gốc
+                    <button
+                      className="btn-secondary"
+                      style={{ padding: '6px 10px', fontSize: 12 }}
+                      disabled={lkFriendsLoading}
+                      onClick={() => syncLocketAll()}
+                    >
+                      <RefreshCw size={13} />
+                      {lkFriendsLoading ? 'Đang tải...' : 'Đồng bộ'}
                     </button>
                   </div>
-                ) : (
-                  <div>
-                    {lkFeed.map((m) => (
-                      <article key={m.id} className="moment-card">
-                        <div className="moment-meta">
-                          <div style={{ fontSize: 12, color: '#9a9aa6', fontWeight: 600 }}>
-                            {formatRelativeTime(m.createdAt)}
-                          </div>
-                          {(m.videoUrl || m.thumbnailUrl) && (
-                            <a
-                              href={m.videoUrl || m.thumbnailUrl}
-                              target="_blank"
-                              rel="noreferrer"
-                              className="icon-btn"
-                              title="Mở / tải ảnh gốc"
-                            >
-                              <Download size={16} />
-                            </a>
-                          )}
-                        </div>
-                        <div className="squircle-frame">
-                          {m.videoUrl ? (
-                            <video src={m.videoUrl} controls playsInline className="squircle-media" />
-                          ) : (
-                            <img
-                              src={m.thumbnailUrl}
-                              alt={m.caption || 'Locket'}
-                              className="squircle-media"
-                              loading="lazy"
-                            />
-                          )}
-                          {m.caption && (
-                            <div
-                              className="overlay-caption"
-                              style={{
-                                background: 'rgba(18, 18, 22, 0.78)',
-                                color: '#FFFFFF',
-                                border: '1px solid rgba(255,255,255,0.2)',
-                              }}
-                            >
-                              {m.caption}
+
+                  {lkFriends.length === 0 ? (
+                    <div style={{ fontSize: 13, color: '#9a9aa6' }}>
+                      {lkFriendsLoading
+                        ? 'Đang lấy danh sách bạn bè từ Locket gốc...'
+                        : 'Chưa thấy bạn bè nào — bấm Đồng bộ để tải từ Locket gốc.'}
+                    </div>
+                  ) : (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                      {lkFriends.map((f) => (
+                        <div key={f.uid} className="friend-list-row">
+                          <div className="author-pill">
+                            <span className="avatar-circle">
+                              {f.profilePictureUrl ? (
+                                <img src={f.profilePictureUrl} alt={f.displayName} />
+                              ) : (
+                                '✨'
+                              )}
+                            </span>
+                            <div>
+                              <div style={{ fontSize: 14, fontWeight: 700 }}>{f.displayName}</div>
+                              {f.username && (
+                                <div style={{ fontSize: 11.5, color: '#9a9aa6' }}>@{f.username}</div>
+                              )}
                             </div>
-                          )}
+                          </div>
+                          <button
+                            className="btn-secondary"
+                            style={{ padding: '6px 10px', fontSize: 12 }}
+                            onClick={() => {
+                              setFeedSource('locket');
+                              setLkFeedFilter(f.uid);
+                              setTab('feed');
+                            }}
+                          >
+                            Xem ảnh
+                          </button>
                         </div>
-                      </article>
-                    ))}
-                  </div>
-                )}
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                <button
+                  className="btn-gold"
+                  onClick={() => {
+                    setFeedSource('locket');
+                    setLkFeedFilter('all');
+                    setTab('feed');
+                  }}
+                >
+                  <Heart size={17} /> Xem toàn bộ Feed & Ảnh cũ ({lkFeed.length})
+                </button>
               </>
             )}
           </>

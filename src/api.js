@@ -51,8 +51,14 @@ export const api = {
     request('/api/locket/login', { method: 'POST', body: JSON.stringify(payload) }),
   locketRefresh: (payload) =>
     request('/api/locket/refresh', { method: 'POST', body: JSON.stringify(payload) }),
+  locketFriends: (payload) =>
+    request('/api/locket/friends', { method: 'POST', body: JSON.stringify(payload) }),
   locketFeed: (payload) =>
     request('/api/locket/feed', { method: 'POST', body: JSON.stringify(payload) }),
+  locketReact: (payload) =>
+    request('/api/locket/react', { method: 'POST', body: JSON.stringify(payload) }),
+  locketDelete: (payload) =>
+    request('/api/locket/delete', { method: 'POST', body: JSON.stringify(payload) }),
   locketUpload: (formData) =>
     request('/api/locket/upload', { method: 'POST', body: formData }),
 };

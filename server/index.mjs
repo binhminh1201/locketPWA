@@ -1006,31 +1006,197 @@ app.post(
   })
 );
 
+const locketUserCache = new Map(); // uid -> { data, ts }
+const LOCKET_USER_CACHE_TTL = 10 * 60 * 1000;
+
+async function fetchLocketUserProfile(uid, idToken, appCheckToken = '') {
+  if (!uid) return null;
+  const cached = locketUserCache.get(uid);
+  if (cached && Date.now() - cached.ts < LOCKET_USER_CACHE_TTL) {
+    return cached.data;
+  }
+  const headers = {
+    ...LOCKET_HEADERS_BASE,
+    Authorization: `Bearer ${idToken}`,
+  };
+  if (appCheckToken) headers['X-Firebase-AppCheck'] = appCheckToken;
+
+  try {
+    const res = await fetch('https://api.locketcamera.com/fetchUserV2', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ data: { user_uid: uid } }),
+    });
+    if (!res.ok) return null;
+    const body = await res.json().catch(() => ({}));
+    const raw = body?.result?.data || body?.result || null;
+    if (!raw) return null;
+    const first = raw.first_name || '';
+    const last = raw.last_name || '';
+    const profile = {
+      uid: raw.uid || uid,
+      firstName: first,
+      lastName: last,
+      displayName: `${first} ${last}`.trim() || raw.username || uid.slice(0, 8),
+      username: raw.username || '',
+      profilePictureUrl: raw.profile_picture_url || '',
+      badge: raw.badge || null,
+    };
+    locketUserCache.set(uid, { data: profile, ts: Date.now() });
+    return profile;
+  } catch {
+    return null;
+  }
+}
+
+async function fetchLocketFriendUidsFromFirestore(localId, idToken) {
+  const uids = [];
+  let pageToken = '';
+  for (let page = 0; page < 5; page++) {
+    const qs = new URLSearchParams({ pageSize: '100' });
+    if (pageToken) qs.set('pageToken', pageToken);
+    const url = `https://firestore.googleapis.com/v1/projects/locket-4252a/databases/(default)/documents/users/${encodeURIComponent(localId)}/friends?${qs}`;
+    const res = await fetch(url, {
+      headers: { Authorization: `Bearer ${idToken}` },
+    });
+    if (!res.ok) break;
+    const data = await res.json().catch(() => ({}));
+    const docs = Array.isArray(data.documents) ? data.documents : [];
+    for (const doc of docs) {
+      const fUid =
+        doc?.fields?.user?.stringValue ||
+        String(doc?.name || '').split('/').pop() ||
+        '';
+      if (fUid && fUid !== localId) uids.push(fUid);
+    }
+    if (!data.nextPageToken) break;
+    pageToken = data.nextPageToken;
+  }
+  return [...new Set(uids)];
+}
+
+async function resolveLocketUsersBatch(uids, idToken, appCheckToken = '') {
+  const unique = [...new Set(uids.filter(Boolean))];
+  const result = new Map();
+  const concurrency = 8;
+  for (let i = 0; i < unique.length; i += concurrency) {
+    const chunk = unique.slice(i, i + concurrency);
+    const profiles = await Promise.all(
+      chunk.map((uid) => fetchLocketUserProfile(uid, idToken, appCheckToken))
+    );
+    chunk.forEach((uid, idx) => {
+      if (profiles[idx]) result.set(uid, profiles[idx]);
+    });
+  }
+  return result;
+}
+
+function buildLocketOverlay(caption, captionStyle = 'gold') {
+  const text = String(caption || '').trim();
+  if (!text) return [];
+  const paletteMap = {
+    glass: { text_color: '#FFFFFFE6', colors: [] },
+    gold: { text_color: '#141108FF', colors: ['#FFE066FF', '#FFB800FF'] },
+    sunset: { text_color: '#FFFFFFFF', colors: ['#FF6B6BFF', '#FFB800FF'] },
+    neon: { text_color: '#FFFFFFFF', colors: ['#7C3AEDFF', '#EC4899FF'] },
+    polaroid: { text_color: '#111111FF', colors: ['#FFFFFFFF', '#F2F2F7FF'] },
+    minimal: { text_color: '#FFD166FF', colors: ['#111116E6', '#000000E6'] },
+  };
+  const pal = paletteMap[captionStyle] || paletteMap.glass;
+  return [
+    {
+      data: {
+        text,
+        text_color: pal.text_color,
+        type: 'standard',
+        max_lines: 4,
+        background: {
+          material_blur: 'ultra_thin',
+          colors: pal.colors,
+        },
+      },
+      alt_text: text,
+      overlay_id: 'caption:standard',
+      overlay_type: 'caption',
+    },
+  ];
+}
+
+function extractCaptionFromMoment(m) {
+  if (m.caption && String(m.caption).trim()) return String(m.caption).trim();
+  if (Array.isArray(m.overlays)) {
+    for (const ov of m.overlays) {
+      const txt = ov?.data?.text || ov?.alt_text;
+      if (txt && String(txt).trim()) return String(txt).trim();
+    }
+  }
+  return '';
+}
+
+app.post(
+  '/api/locket/friends',
+  asyncHandler(async (req, res) => {
+    const idToken = String(req.body.idToken || '').trim();
+    const localId = String(req.body.localId || '').trim();
+    const appCheckToken = String(req.body.appCheckToken || '').trim();
+    if (!idToken || !localId) {
+      return res.status(401).json({ error: 'Thiếu idToken hoặc localId của Locket.' });
+    }
+
+    const extraUids = Array.isArray(req.body.extraUids) ? req.body.extraUids : [];
+    const fsUids = await fetchLocketFriendUidsFromFirestore(localId, idToken);
+    const allUids = [...new Set([...fsUids, ...extraUids.filter((u) => u && u !== localId)])];
+
+    const profileMap = await resolveLocketUsersBatch([localId, ...allUids], idToken, appCheckToken);
+    const selfProfile = profileMap.get(localId) || null;
+    const friends = allUids.map((uid) => {
+      const p = profileMap.get(uid);
+      return (
+        p || {
+          uid,
+          firstName: '',
+          lastName: '',
+          displayName: `Friend ${uid.slice(0, 6)}`,
+          username: '',
+          profilePictureUrl: '',
+          badge: null,
+        }
+      );
+    });
+
+    res.json({ self: selfProfile, friends, sourceCount: fsUids.length });
+  })
+);
+
 app.post(
   '/api/locket/feed',
   asyncHandler(async (req, res) => {
     const idToken = String(req.body.idToken || '').trim();
+    const localId = String(req.body.localId || '').trim();
+    const appCheckToken = String(req.body.appCheckToken || '').trim();
+    const syncToken = req.body.syncToken ? String(req.body.syncToken) : '';
     const lastFetch = Number(req.body.lastFetch || 1);
+    const excludedUsers = Array.isArray(req.body.excludedUsers) ? req.body.excludedUsers : [];
     if (!idToken) return res.status(401).json({ error: 'Thiếu Locket idToken.' });
 
     const headers = {
       ...LOCKET_HEADERS_BASE,
       Authorization: `Bearer ${idToken}`,
     };
-    if (req.body.appCheckToken) {
-      headers['X-Firebase-AppCheck'] = String(req.body.appCheckToken).trim();
-    }
+    if (appCheckToken) headers['X-Firebase-AppCheck'] = appCheckToken;
+
+    const payloadData = {
+      excluded_users: excludedUsers,
+      fetch_streak: false,
+      should_count_missed_moments: false,
+      last_fetch: lastFetch,
+    };
+    if (syncToken) payloadData.sync_token = syncToken;
 
     const lkRes = await fetch('https://api.locketcamera.com/getLatestMomentV2', {
       method: 'POST',
       headers,
-      body: JSON.stringify({
-        data: {
-          excluded_users: [],
-          last_fetch: lastFetch,
-          should_count_missed_moments: false,
-        },
-      }),
+      body: JSON.stringify({ data: payloadData }),
     });
     const data = await lkRes.json().catch(() => ({}));
     if (!lkRes.ok) {
@@ -1039,18 +1205,168 @@ app.post(
         .json({ error: data.error?.message || `Locket API lỗi (${lkRes.status})` });
     }
 
-    const raw = data?.result?.data || [];
-    const moments = raw.map((m) => ({
-      id: m.canonical_uid || m.id || uuidv4(),
-      user: m.user || '',
-      thumbnailUrl: m.thumbnail_url || '',
-      videoUrl: m.video_url || '',
-      caption: m.caption || '',
-      createdAt: m.date?._seconds ? new Date(m.date._seconds * 1000).toISOString() : new Date().toISOString(),
-    }));
-    res.json({ moments });
+    const resultObj = data?.result || {};
+    const raw = Array.isArray(resultObj.data) ? resultObj.data : [];
+    const authorUids = [...new Set(raw.map((m) => m.user).filter(Boolean))];
+    const userMap = await resolveLocketUsersBatch(authorUids, idToken, appCheckToken);
+
+    const moments = raw.map((m) => {
+      const author = userMap.get(m.user);
+      const sec = m.date?._seconds || m.date?.seconds || 0;
+      const captionText = extractCaptionFromMoment(m);
+      return {
+        id: m.canonical_uid || m.id || uuidv4(),
+        user: m.user || '',
+        authorName: author?.displayName || (m.user === localId ? 'Bạn' : m.user?.slice(0, 8) || 'Locket'),
+        authorUsername: author?.username || '',
+        authorAvatarUrl: author?.profilePictureUrl || '',
+        isOwner: Boolean(localId && m.user === localId),
+        thumbnailUrl: m.thumbnail_url || '',
+        videoUrl: m.video_url || '',
+        caption: captionText,
+        overlays: Array.isArray(m.overlays) ? m.overlays : [],
+        createdAt: sec ? new Date(sec * 1000).toISOString() : new Date().toISOString(),
+        timestampSec: sec,
+      };
+    });
+
+    const nextSyncToken = resultObj.sync_token || resultObj.page_token || '';
+    res.json({
+      moments,
+      syncToken: nextSyncToken,
+      hasMore: Boolean(nextSyncToken),
+    });
   })
 );
+
+app.post(
+  '/api/locket/react',
+  asyncHandler(async (req, res) => {
+    const idToken = String(req.body.idToken || '').trim();
+    const momentUid = String(req.body.momentUid || '').trim();
+    const reaction = String(req.body.reaction || '❤️').trim();
+    const appCheckToken = String(req.body.appCheckToken || '').trim();
+    if (!idToken || !momentUid) {
+      return res.status(400).json({ error: 'Thiếu idToken hoặc momentUid.' });
+    }
+    const headers = {
+      ...LOCKET_HEADERS_BASE,
+      Authorization: `Bearer ${idToken}`,
+    };
+    if (appCheckToken) headers['X-Firebase-AppCheck'] = appCheckToken;
+
+    const lkRes = await fetch('https://api.locketcamera.com/reactToMoment', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        data: {
+          moment_uid: momentUid,
+          reaction,
+          intensity: 0,
+        },
+      }),
+    });
+    const data = await lkRes.json().catch(() => ({}));
+    if (!lkRes.ok) {
+      return res.status(lkRes.status).json({ error: data.error?.message || `Reaction lỗi (${lkRes.status})` });
+    }
+    res.json({ ok: true, result: data.result || data });
+  })
+);
+
+app.post(
+  '/api/locket/delete',
+  asyncHandler(async (req, res) => {
+    const idToken = String(req.body.idToken || '').trim();
+    const momentUid = String(req.body.momentUid || '').trim();
+    const appCheckToken = String(req.body.appCheckToken || '').trim();
+    if (!idToken || !momentUid) {
+      return res.status(400).json({ error: 'Thiếu idToken hoặc momentUid.' });
+    }
+    const headers = {
+      ...LOCKET_HEADERS_BASE,
+      Authorization: `Bearer ${idToken}`,
+    };
+    if (appCheckToken) headers['X-Firebase-AppCheck'] = appCheckToken;
+
+    const lkRes = await fetch('https://api.locketcamera.com/deleteMomentV2', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        data: { moment_uid: momentUid },
+      }),
+    });
+    const data = await lkRes.json().catch(() => ({}));
+    if (!lkRes.ok) {
+      return res.status(lkRes.status).json({ error: data.error?.message || `Xóa ảnh Locket lỗi (${lkRes.status})` });
+    }
+    res.json({ ok: true });
+  })
+);
+
+async function uploadToFirebaseStorageResumable({ bucket, objectPath, buffer, contentType, idToken }) {
+  const encodedPath = encodeURIComponent(objectPath);
+  // Correct Firebase Storage resumable endpoint: /v0/b/{bucket}/o?uploadType=resumable&name={encodedPath}
+  const initUrl = `https://firebasestorage.googleapis.com/v0/b/${bucket}/o?uploadType=resumable&name=${encodedPath}`;
+  const initRes = await fetch(initUrl, {
+    method: 'POST',
+    headers: {
+      Authorization: `Firebase ${idToken}`,
+      'Content-Type': 'application/json; charset=UTF-8',
+      'x-goog-upload-protocol': 'resumable',
+      'x-goog-upload-command': 'start',
+      'x-goog-upload-header-content-length': String(buffer.length),
+      'x-goog-upload-header-content-type': contentType,
+    },
+    body: JSON.stringify({
+      name: objectPath,
+      contentType,
+      bucket,
+    }),
+  });
+
+  const uploadUrl = initRes.headers.get('x-goog-upload-url');
+  if (!initRes.ok || !uploadUrl) {
+    const errText = await initRes.text().catch(() => '');
+    return { ok: false, status: initRes.status, error: `init ${bucket} (${initRes.status}): ${errText.slice(0, 180)}` };
+  }
+
+  const finRes = await fetch(uploadUrl, {
+    method: 'PUT',
+    headers: {
+      'Content-Type': 'application/octet-stream',
+      'x-goog-upload-offset': '0',
+      'x-goog-upload-command': 'upload, finalize',
+    },
+    body: buffer,
+  });
+  const finText = await finRes.text().catch(() => '');
+  let finData = {};
+  try {
+    finData = finText ? JSON.parse(finText) : {};
+  } catch {
+    finData = {};
+  }
+  if (!finRes.ok) {
+    return { ok: false, status: finRes.status, error: `finalize ${bucket} (${finRes.status}): ${finText.slice(0, 180)}` };
+  }
+
+  let downloadTokens = finData.downloadTokens;
+  if (!downloadTokens) {
+    const metaRes = await fetch(
+      `https://firebasestorage.googleapis.com/v0/b/${bucket}/o/${encodedPath}`,
+      { headers: { Authorization: `Firebase ${idToken}` } }
+    );
+    const metaData = await metaRes.json().catch(() => ({}));
+    downloadTokens = metaData.downloadTokens;
+  }
+
+  const tokenParam = downloadTokens
+    ? `&token=${encodeURIComponent(String(downloadTokens).split(',')[0])}`
+    : '';
+  const publicUrl = `https://firebasestorage.googleapis.com/v0/b/${bucket}/o/${encodedPath}?alt=media${tokenParam}`;
+  return { ok: true, publicUrl, bucket };
+}
 
 app.post(
   '/api/locket/upload',
@@ -1060,8 +1376,22 @@ app.post(
     const idToken = String(req.body.idToken || '').trim();
     const localId = String(req.body.localId || '').trim();
     const caption = String(req.body.caption || '').trim().slice(0, 120);
+    const captionStyle = String(req.body.captionStyle || 'gold').trim();
+    const appCheckToken = String(req.body.appCheckToken || '').trim();
     if (!idToken || !localId) {
       return res.status(401).json({ error: 'Thiếu idToken hoặc localId của tài khoản Locket.' });
+    }
+
+    let recipients = [];
+    if (req.body.recipients) {
+      try {
+        const parsed = JSON.parse(req.body.recipients);
+        if (Array.isArray(parsed)) {
+          recipients = parsed.filter((r) => r && r !== 'all');
+        }
+      } catch {
+        recipients = [];
+      }
     }
 
     const isVideo = req.file.mimetype.startsWith('video/');
@@ -1070,72 +1400,57 @@ app.post(
     const objectPath = isVideo
       ? `users/${localId}/moments/videos/${fileName}`
       : `users/${localId}/moments/thumbnails/${fileName}`;
-    const encodedPath = encodeURIComponent(objectPath);
 
-    // Step 1: Initiate Firebase Storage resumable upload
-    const initUrl = `https://firebasestorage.googleapis.com/v0/b/locket-img/o/${encodedPath}?uploadType=resumable&name=${encodedPath}`;
-    const initRes = await fetch(initUrl, {
-      method: 'POST',
-      headers: {
-        Authorization: `Firebase ${idToken}`,
-        'Content-Type': 'application/json; charset=UTF-8',
-        'x-goog-upload-protocol': 'resumable',
-        'x-goog-upload-command': 'start',
-        'x-goog-upload-header-content-length': String(req.file.buffer.length),
-        'x-goog-upload-header-content-type': req.file.mimetype,
-      },
-      body: JSON.stringify({
-        name: objectPath,
-        contentType: req.file.mimetype,
-        bucket: 'locket-img',
-      }),
-    });
+    // Try Locket's dedicated media bucket first, then default Firebase project bucket
+    const candidateBuckets = isVideo
+      ? ['locket-video', 'locket-4252a.appspot.com']
+      : ['locket-img', 'locket-4252a.appspot.com'];
 
-    const uploadUrl = initRes.headers.get('x-goog-upload-url');
-    if (!initRes.ok || !uploadUrl) {
-      const errBody = await initRes.text().catch(() => '');
-      return res.status(initRes.status || 502).json({
-        error: `Firebase Storage init lỗi (${initRes.status}): ${errBody.slice(0, 200)}`,
+    let uploaded = null;
+    const bucketErrors = [];
+    for (const bucket of candidateBuckets) {
+      const attempt = await uploadToFirebaseStorageResumable({
+        bucket,
+        objectPath,
+        buffer: req.file.buffer,
+        contentType: req.file.mimetype || (isVideo ? 'video/mp4' : 'image/jpeg'),
+        idToken,
+      });
+      if (attempt.ok) {
+        uploaded = attempt;
+        break;
+      }
+      bucketErrors.push(attempt.error);
+    }
+
+    if (!uploaded) {
+      return res.status(502).json({
+        error: `Upload Firebase Storage thất bại: ${bucketErrors.join(' | ')}`,
       });
     }
 
-    // Step 2: Upload bytes & finalize
-    const finRes = await fetch(uploadUrl, {
-      method: 'PUT',
-      headers: {
-        'Content-Length': String(req.file.buffer.length),
-        'x-goog-upload-offset': '0',
-        'x-goog-upload-command': 'upload, finalize',
-      },
-      body: req.file.buffer,
-    });
-    const finData = await finRes.json().catch(() => ({}));
-    if (!finRes.ok || !finData.downloadTokens) {
-      return res.status(finRes.status || 502).json({
-        error: `Firebase Storage upload lỗi (${finRes.status})`,
-      });
-    }
-
-    const downloadToken = String(finData.downloadTokens).split(',')[0];
-    const mediaPublicUrl = `https://firebasestorage.googleapis.com/v0/b/locket-img/o/${encodedPath}?alt=media&token=${encodeURIComponent(downloadToken)}`;
-
-    // Step 3: Post moment to Locket backend
+    const md5 = crypto.createHash('md5').update(req.file.buffer).digest('hex');
     const postHeaders = {
       ...LOCKET_HEADERS_BASE,
       Authorization: `Bearer ${idToken}`,
     };
-    if (req.body.appCheckToken) {
-      postHeaders['X-Firebase-AppCheck'] = String(req.body.appCheckToken).trim();
-    }
+    if (appCheckToken) postHeaders['X-Firebase-AppCheck'] = appCheckToken;
+
+    const sentToAll = recipients.length === 0;
+    const overlays = buildLocketOverlay(caption, captionStyle);
 
     const postPayload = {
       data: {
-        thumbnail_url: mediaPublicUrl,
-        ...(isVideo ? { video_url: mediaPublicUrl } : {}),
+        thumbnail_url: uploaded.publicUrl,
+        ...(isVideo ? { video_url: uploaded.publicUrl } : {}),
         caption,
-        sent_to_all: true,
-        recipients: [],
-        analytics: { platform: 'ios' },
+        sent_to_all: sentToAll,
+        recipients: sentToAll ? [] : recipients,
+        md5,
+        overlays,
+        show_personally: false,
+        update_firestore: true,
+        analytics: { platform: 'android' },
       },
     };
 
@@ -1144,16 +1459,24 @@ app.post(
       headers: postHeaders,
       body: JSON.stringify(postPayload),
     });
-    const postData = await postRes.json().catch(() => ({}));
+    const postText = await postRes.text().catch(() => '');
+    let postData = {};
+    try {
+      postData = postText ? JSON.parse(postText) : {};
+    } catch {
+      postData = {};
+    }
+
     if (!postRes.ok) {
       return res.status(postRes.status).json({
-        error: postData.error?.message || `postMomentV2 lỗi (${postRes.status})`,
+        error: `postMomentV2 lỗi (${postRes.status}): ${postData.error?.message || postText.slice(0, 180)}`,
       });
     }
 
     res.status(201).json({
       ok: true,
-      mediaUrl: mediaPublicUrl,
+      bucket: uploaded.bucket,
+      mediaUrl: uploaded.publicUrl,
       locketResult: postData.result || postData,
     });
   })
