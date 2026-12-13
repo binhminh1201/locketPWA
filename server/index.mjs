@@ -1305,12 +1305,38 @@ app.post(
   })
 );
 
+function inspectJwtPayload(jwt) {
+  try {
+    const parts = String(jwt || '').split('.');
+    if (parts.length < 2) return null;
+    const json = Buffer.from(parts[1].replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString('utf8');
+    return JSON.parse(json);
+  } catch {
+    return null;
+  }
+}
+
 async function uploadToFirebaseStorage({ bucket, objectPath, buffer, contentType, idToken, localId, appCheckToken = '' }) {
   const encodedPath = encodeURIComponent(objectPath);
   const errors = [];
 
-  // Exact Locket-Dio resumable upload format (clean headers, no mixed iOS+Android headers)
+  // Variant 1: Exact Locket v1.247.3 Android Firebase Storage SDK (cacheControl from live Remote Config)
+  // Variant 2: Exact Locket-Dio iOS resumable with Bearer auth
   const variants = [
+    {
+      label: 'v1247-android-sdk',
+      url: `https://firebasestorage.googleapis.com/v0/b/${bucket}/o?name=${encodedPath}`,
+      auth: `Firebase ${idToken}`,
+      extraHeaders: {
+        'X-Firebase-Storage-Version': 'Android/21.0.1',
+        ...LOCKET_FIREBASE_HEADERS,
+      },
+      body: {
+        name: objectPath,
+        contentType,
+        cacheControl: 'public, max-age=604800',
+      },
+    },
     {
       label: 'dio-resumable-bearer',
       url: `https://firebasestorage.googleapis.com/v0/b/${bucket}/o?uploadType=resumable&name=${encodedPath}`,
@@ -1319,22 +1345,14 @@ async function uploadToFirebaseStorage({ bucket, objectPath, buffer, contentType
         'x-firebase-storage-version': 'ios/10.13.0',
         'user-agent': 'com.locket.Locket/1.43.1 iPhone/17.2 hw/iPhone15_3 (GTMSUF/1)',
       },
-    },
-    {
-      label: 'dio-path-resumable-bearer',
-      url: `https://firebasestorage.googleapis.com/v0/b/${bucket}/o/${encodedPath}?uploadType=resumable&name=${encodedPath}`,
-      auth: `Bearer ${idToken}`,
-      extraHeaders: {
-        'x-firebase-storage-version': 'ios/10.13.0',
-        'user-agent': 'com.locket.Locket/1.43.1 iPhone/17.2 hw/iPhone15_3 (GTMSUF/1)',
-      },
-    },
-    {
-      label: 'android-resumable-firebase',
-      url: `https://firebasestorage.googleapis.com/v0/b/${bucket}/o?uploadType=resumable&name=${encodedPath}`,
-      auth: `Firebase ${idToken}`,
-      extraHeaders: {
-        ...LOCKET_FIREBASE_HEADERS,
+      body: {
+        name: objectPath,
+        contentType,
+        bucket: '',
+        metadata: {
+          creator: localId,
+          visibility: 'private',
+        },
       },
     },
   ];
@@ -1357,15 +1375,7 @@ async function uploadToFirebaseStorage({ bucket, objectPath, buffer, contentType
       const initRes = await fetch(v.url, {
         method: 'POST',
         headers,
-        body: JSON.stringify({
-          name: objectPath,
-          contentType,
-          bucket: '',
-          metadata: {
-            creator: localId,
-            visibility: 'private',
-          },
-        }),
+        body: JSON.stringify(v.body),
       });
 
       const uploadUrl = initRes.headers.get('x-goog-upload-url');
@@ -1487,8 +1497,13 @@ app.post(
     }
 
     if (!uploaded) {
+      const claims = inspectJwtPayload(idToken);
+      const nowSec = Math.floor(Date.now() / 1000);
+      const tokenDiag = claims
+        ? ` [jwt aud=${claims.aud}, subMatch=${claims.sub === localId}, expIn=${(claims.exp || 0) - nowSec}s, hasAppCheck=${Boolean(appCheckToken)}]`
+        : ' [jwt=unparseable]';
       return res.status(502).json({
-        error: `Upload locket-img thất bại: ${bucketErrors.join(' | ')}`,
+        error: `Upload locket-img thất bại: ${bucketErrors.join(' | ')}${tokenDiag}`,
       });
     }
 
