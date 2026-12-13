@@ -142,11 +142,21 @@ export async function renderSquareMomentBlob({
 
   return new Promise((resolve, reject) => {
     canvas.toBlob(
-      (blob) => {
-        if (blob) resolve(blob);
-        else reject(new Error('Không thể xuất ảnh từ canvas.'));
+      (webpBlob) => {
+        if (webpBlob && webpBlob.type === 'image/webp') {
+          resolve(webpBlob);
+          return;
+        }
+        canvas.toBlob(
+          (jpgBlob) => {
+            if (jpgBlob) resolve(jpgBlob);
+            else reject(new Error('Không thể xuất ảnh từ canvas.'));
+          },
+          'image/jpeg',
+          0.9
+        );
       },
-      'image/jpeg',
+      'image/webp',
       0.9
     );
   });

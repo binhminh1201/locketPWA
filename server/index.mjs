@@ -1305,115 +1305,111 @@ app.post(
   })
 );
 
-async function uploadToFirebaseStorage({ bucket, objectPath, buffer, contentType, idToken }) {
+async function uploadToFirebaseStorage({ bucket, objectPath, buffer, contentType, idToken, localId, appCheckToken = '' }) {
   const encodedPath = encodeURIComponent(objectPath);
   const errors = [];
 
-  // Attempt A: Firebase Storage 1-shot media upload (cleanest, works on standard Firebase Storage v0)
-  try {
-    const mediaUrl = `https://firebasestorage.googleapis.com/v0/b/${bucket}/o?uploadType=media&name=${encodedPath}`;
-    const res = await fetch(mediaUrl, {
-      method: 'POST',
-      headers: {
-        Authorization: `Firebase ${idToken}`,
-        'Content-Type': contentType,
+  // Exact Locket resumable upload format (with Bearer auth + creator/private metadata)
+  const variants = [
+    {
+      label: 'locket-resumable-bearer',
+      url: `https://firebasestorage.googleapis.com/v0/b/${bucket}/o/${encodedPath}?uploadType=resumable&name=${encodedPath}`,
+      auth: `Bearer ${idToken}`,
+    },
+    {
+      label: 'sdk-resumable-bearer',
+      url: `https://firebasestorage.googleapis.com/v0/b/${bucket}/o?name=${encodedPath}`,
+      auth: `Bearer ${idToken}`,
+    },
+    {
+      label: 'sdk-resumable-firebase',
+      url: `https://firebasestorage.googleapis.com/v0/b/${bucket}/o?name=${encodedPath}`,
+      auth: `Firebase ${idToken}`,
+    },
+  ];
+
+  for (const v of variants) {
+    try {
+      const headers = {
+        Authorization: v.auth,
+        'Content-Type': 'application/json; charset=UTF-8',
+        'X-Goog-Upload-Protocol': 'resumable',
+        'X-Goog-Upload-Command': 'start',
+        'X-Goog-Upload-Content-Length': String(buffer.length),
+        'X-Goog-Upload-Content-Type': contentType,
+        'X-Goog-Upload-Header-Content-Length': String(buffer.length),
+        'X-Goog-Upload-Header-Content-Type': contentType,
+        'X-Firebase-Storage-Version': 'ios/10.13.0',
         ...LOCKET_FIREBASE_HEADERS,
-      },
-      body: buffer,
-    });
-    const text = await res.text().catch(() => '');
-    if (res.ok) {
-      let data = {};
-      try {
-        data = text ? JSON.parse(text) : {};
-      } catch {
-        data = {};
+      };
+      if (appCheckToken) headers['X-Firebase-AppCheck'] = appCheckToken;
+
+      const initRes = await fetch(v.url, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          name: objectPath,
+          contentType,
+          bucket: '',
+          metadata: {
+            creator: localId,
+            visibility: 'private',
+          },
+        }),
+      });
+
+      const uploadUrl = initRes.headers.get('x-goog-upload-url');
+      if (!initRes.ok || !uploadUrl) {
+        const errText = await initRes.text().catch(() => '');
+        errors.push(`${v.label} ${bucket} (${initRes.status}): ${errText.slice(0, 120)}`);
+        continue;
       }
-      const tokenParam = data.downloadTokens
-        ? `&token=${encodeURIComponent(String(data.downloadTokens).split(',')[0])}`
+
+      const finRes = await fetch(uploadUrl, {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/octet-stream',
+          'X-Goog-Upload-Offset': '0',
+          'X-Goog-Upload-Command': 'upload, finalize',
+        },
+        body: buffer,
+      });
+      const finText = await finRes.text().catch(() => '');
+      let finData = {};
+      try {
+        finData = finText ? JSON.parse(finText) : {};
+      } catch {
+        finData = {};
+      }
+      if (!finRes.ok) {
+        errors.push(`${v.label}-put ${bucket} (${finRes.status}): ${finText.slice(0, 120)}`);
+        continue;
+      }
+
+      let downloadTokens = finData.downloadTokens;
+      if (!downloadTokens) {
+        const metaRes = await fetch(
+          `https://firebasestorage.googleapis.com/v0/b/${bucket}/o/${encodedPath}`,
+          { headers: { Authorization: v.auth, ...LOCKET_FIREBASE_HEADERS } }
+        );
+        const metaData = await metaRes.json().catch(() => ({}));
+        downloadTokens = metaData.downloadTokens;
+      }
+
+      const tokenParam = downloadTokens
+        ? `&token=${encodeURIComponent(String(downloadTokens).split(',')[0])}`
         : '';
       return {
         ok: true,
         bucket,
         publicUrl: `https://firebasestorage.googleapis.com/v0/b/${bucket}/o/${encodedPath}?alt=media${tokenParam}`,
       };
+    } catch (e) {
+      errors.push(`${v.label} ${bucket} err: ${e.message}`);
     }
-    errors.push(`media ${bucket} (${res.status}): ${text.slice(0, 140)}`);
-  } catch (e) {
-    errors.push(`media ${bucket} err: ${e.message}`);
   }
 
-  // Attempt B: Firebase SDK Resumable protocol (?name=... without conflicting uploadType=resumable)
-  try {
-    const initUrl = `https://firebasestorage.googleapis.com/v0/b/${bucket}/o?name=${encodedPath}`;
-    const initRes = await fetch(initUrl, {
-      method: 'POST',
-      headers: {
-        Authorization: `Firebase ${idToken}`,
-        'Content-Type': 'application/json; charset=UTF-8',
-        'X-Goog-Upload-Protocol': 'resumable',
-        'X-Goog-Upload-Command': 'start',
-        'X-Goog-Upload-Header-Content-Length': String(buffer.length),
-        'X-Goog-Upload-Header-Content-Type': contentType,
-        ...LOCKET_FIREBASE_HEADERS,
-      },
-      body: JSON.stringify({
-        name: objectPath,
-        contentType,
-        bucket,
-      }),
-    });
-
-    const uploadUrl = initRes.headers.get('x-goog-upload-url');
-    if (!initRes.ok || !uploadUrl) {
-      const errText = await initRes.text().catch(() => '');
-      errors.push(`resumable-init ${bucket} (${initRes.status}): ${errText.slice(0, 140)}`);
-      return { ok: false, error: errors.join(' ; ') };
-    }
-
-    const finRes = await fetch(uploadUrl, {
-      method: 'PUT',
-      headers: {
-        'Content-Type': 'application/octet-stream',
-        'X-Goog-Upload-Offset': '0',
-        'X-Goog-Upload-Command': 'upload, finalize',
-      },
-      body: buffer,
-    });
-    const finText = await finRes.text().catch(() => '');
-    let finData = {};
-    try {
-      finData = finText ? JSON.parse(finText) : {};
-    } catch {
-      finData = {};
-    }
-    if (!finRes.ok) {
-      errors.push(`resumable-put ${bucket} (${finRes.status}): ${finText.slice(0, 140)}`);
-      return { ok: false, error: errors.join(' ; ') };
-    }
-
-    let downloadTokens = finData.downloadTokens;
-    if (!downloadTokens) {
-      const metaRes = await fetch(
-        `https://firebasestorage.googleapis.com/v0/b/${bucket}/o/${encodedPath}`,
-        { headers: { Authorization: `Firebase ${idToken}`, ...LOCKET_FIREBASE_HEADERS } }
-      );
-      const metaData = await metaRes.json().catch(() => ({}));
-      downloadTokens = metaData.downloadTokens;
-    }
-
-    const tokenParam = downloadTokens
-      ? `&token=${encodeURIComponent(String(downloadTokens).split(',')[0])}`
-      : '';
-    return {
-      ok: true,
-      bucket,
-      publicUrl: `https://firebasestorage.googleapis.com/v0/b/${bucket}/o/${encodedPath}?alt=media${tokenParam}`,
-    };
-  } catch (e) {
-    errors.push(`resumable ${bucket} err: ${e.message}`);
-    return { ok: false, error: errors.join(' ; ') };
-  }
+  return { ok: false, error: errors.join(' ; ') };
 }
 
 app.post(
@@ -1426,6 +1422,7 @@ app.post(
     const caption = String(req.body.caption || '').trim().slice(0, 120);
     const captionStyle = String(req.body.captionStyle || 'gold').trim();
     const appCheckToken = String(req.body.appCheckToken || '').trim();
+    const fallbackMediaUrl = String(req.body.fallbackMediaUrl || '').trim();
     if (!idToken || !localId) {
       return res.status(401).json({ error: 'Thiếu idToken hoặc localId của tài khoản Locket.' });
     }
@@ -1443,15 +1440,9 @@ app.post(
     }
 
     const isVideo = req.file.mimetype.startsWith('video/');
-    const mime = req.file.mimetype || (isVideo ? 'video/mp4' : 'image/jpeg');
-    const ext = isVideo
-      ? 'mp4'
-      : mime.includes('webp')
-        ? 'webp'
-        : mime.includes('png')
-          ? 'png'
-          : 'jpg';
-    const fileName = `${Date.now()}_${uuidv4().slice(0, 8)}.${ext}`;
+    const mime = isVideo ? req.file.mimetype || 'video/mp4' : 'image/webp';
+    const ext = isVideo ? 'mp4' : 'webp';
+    const fileName = `${Date.now()}_vtd182.${ext}`;
     const objectPath = isVideo
       ? `users/${localId}/moments/videos/${fileName}`
       : `users/${localId}/moments/thumbnails/${fileName}`;
@@ -1470,6 +1461,8 @@ app.post(
         buffer: req.file.buffer,
         contentType: mime,
         idToken,
+        localId,
+        appCheckToken,
       });
       if (attempt.ok) {
         uploaded = attempt;
@@ -1478,7 +1471,15 @@ app.post(
       bucketErrors.push(attempt.error);
     }
 
-    if (!uploaded) {
+    // If Firebase Storage rejected write, fallback to already-uploaded HTTPS CDN URL (Cloudinary)
+    let mediaUrlToPost = uploaded?.publicUrl || '';
+    let usedFallback = false;
+    if (!mediaUrlToPost && /^https?:\/\//i.test(fallbackMediaUrl)) {
+      mediaUrlToPost = fallbackMediaUrl;
+      usedFallback = true;
+    }
+
+    if (!mediaUrlToPost) {
       return res.status(502).json({
         error: `Upload Firebase Storage thất bại: ${bucketErrors.join(' | ')}`,
       });
@@ -1497,8 +1498,8 @@ app.post(
 
     const postPayload = {
       data: {
-        thumbnail_url: uploaded.publicUrl,
-        ...(isVideo ? { video_url: uploaded.publicUrl } : {}),
+        thumbnail_url: mediaUrlToPost,
+        ...(isVideo ? { video_url: mediaUrlToPost } : {}),
         caption,
         sent_to_all: sentToAll,
         recipients: sentToAll ? [] : recipients,
@@ -1506,7 +1507,7 @@ app.post(
         overlays,
         show_personally: false,
         update_firestore: true,
-        analytics: { platform: 'android' },
+        analytics: { platform: 'ios' },
       },
     };
 
@@ -1524,15 +1525,16 @@ app.post(
     }
 
     if (!postRes.ok) {
+      const extra = usedFallback ? ` | Storage err: ${bucketErrors.join(' | ')}` : '';
       return res.status(postRes.status).json({
-        error: `postMomentV2 lỗi (${postRes.status}): ${postData.error?.message || postText.slice(0, 180)}`,
+        error: `postMomentV2 lỗi (${postRes.status}): ${postData.error?.message || postText.slice(0, 180)}${extra}`,
       });
     }
 
     res.status(201).json({
       ok: true,
-      bucket: uploaded.bucket,
-      mediaUrl: uploaded.publicUrl,
+      bucket: uploaded?.bucket || 'cloudinary-fallback',
+      mediaUrl: mediaUrlToPost,
       locketResult: postData.result || postData,
     });
   })

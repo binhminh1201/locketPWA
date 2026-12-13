@@ -595,7 +595,7 @@ export default function App() {
           badgeText: resolvedBadgeText,
           bakeOverlays,
         });
-        mediaName = `locket_${Date.now()}.jpg`;
+        mediaName = mediaBlob.type === 'image/webp' ? `locket_${Date.now()}.webp` : `locket_${Date.now()}.jpg`;
       }
 
       const form = new FormData();
@@ -607,7 +607,8 @@ export default function App() {
       form.append('filter', filterId);
       form.append('recipients', JSON.stringify(selectedRecipients));
 
-      await api.uploadMoment(form);
+      const pwaCreated = await api.uploadMoment(form);
+      const fallbackMediaUrl = pwaCreated?.moment?.mediaUrl || '';
 
       let locketSynced = false;
       let locketErrMsg = '';
@@ -621,6 +622,9 @@ export default function App() {
           lkForm.append('caption', caption);
           lkForm.append('captionStyle', captionStyleId);
           lkForm.append('recipients', JSON.stringify(lkSelectedRecipients));
+          if (/^https?:\/\//i.test(fallbackMediaUrl)) {
+            lkForm.append('fallbackMediaUrl', fallbackMediaUrl);
+          }
           if (fresh.appCheckToken) lkForm.append('appCheckToken', fresh.appCheckToken);
           await api.locketUpload(lkForm);
           locketSynced = true;
