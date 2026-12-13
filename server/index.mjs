@@ -1123,35 +1123,92 @@ async function resolveLocketUsersBatch(uids, idToken, appCheckToken = '') {
   return result;
 }
 
-function buildLocketOverlay(caption, captionStyle = 'gold') {
+function buildLocketOverlay(caption, captionStyle = 'gold', customOverlay = null) {
+  if (customOverlay && typeof customOverlay === 'object') {
+    const text = String(customOverlay.text ?? caption ?? '').trim();
+    const icon = customOverlay.icon ? String(customOverlay.icon).trim() : '';
+    const rawId = String(customOverlay.overlay_id || 'caption:standard').trim();
+    const overlayId = rawId.startsWith('caption:') ? rawId : `caption:${rawId}`;
+    const dataType = String(customOverlay.type || 'standard').trim();
+    const colors = Array.isArray(customOverlay.colors)
+      ? customOverlay.colors.filter((c) => typeof c === 'string' && c.startsWith('#'))
+      : [];
+    const textColor = String(customOverlay.text_color || '#FFFFFFE6').trim();
+
+    if (!text && !icon) return [];
+    const maxLinesVal =
+      dataType === 'static_content' || ['streak', 'time', 'review'].includes(dataType) ? '1' : '4';
+
+    const overlayData = {
+      text,
+      type: dataType,
+      text_color: textColor,
+      max_lines: {
+        value: maxLinesVal,
+        '@type': 'type.googleapis.com/google.protobuf.Int64Value',
+      },
+      background: {
+        material_blur: colors.length === 0 ? 'ultra_thin' : 'regular',
+        colors,
+      },
+    };
+    if (icon) {
+      overlayData.icon = { data: icon, type: 'emoji' };
+    }
+    return [
+      {
+        overlay_type: 'caption',
+        overlay_id: overlayId,
+        alt_text: icon ? `${icon} ${text}`.trim() : text,
+        data: overlayData,
+      },
+    ];
+  }
+
   const text = String(caption || '').trim();
   if (!text) return [];
   const paletteMap = {
     glass: { text_color: '#FFFFFFE6', colors: [] },
-    gold: { text_color: '#141108FF', colors: ['#FFE066FF', '#FFB800FF'] },
-    sunset: { text_color: '#FFFFFFFF', colors: ['#FF6B6BFF', '#FFB800FF'] },
-    neon: { text_color: '#FFFFFFFF', colors: ['#7C3AEDFF', '#EC4899FF'] },
-    polaroid: { text_color: '#111111FF', colors: ['#FFFFFFFF', '#F2F2F7FF'] },
-    minimal: { text_color: '#FFD166FF', colors: ['#111116E6', '#000000E6'] },
+    gold: { text_color: '#141108FF', colors: ['#FFE066', '#FFB800'] },
+    sunset: { text_color: '#FFFFFFFF', colors: ['#FF6B6B', '#FFB800'] },
+    neon: { text_color: '#FFFFFFFF', colors: ['#7C3AED', '#EC4899'] },
+    polaroid: { text_color: '#111111FF', colors: ['#FFFFFF', '#EBEBF0'] },
+    minimal: { text_color: '#FFD166FF', colors: ['#18181D', '#050508'] },
   };
   const pal = paletteMap[captionStyle] || paletteMap.glass;
   return [
     {
+      overlay_type: 'caption',
+      overlay_id: 'caption:standard',
+      alt_text: text,
       data: {
         text,
         text_color: pal.text_color,
         type: 'standard',
-        max_lines: 4,
+        max_lines: {
+          value: '4',
+          '@type': 'type.googleapis.com/google.protobuf.Int64Value',
+        },
         background: {
-          material_blur: 'ultra_thin',
+          material_blur: pal.colors.length === 0 ? 'ultra_thin' : 'regular',
           colors: pal.colors,
         },
       },
-      alt_text: text,
-      overlay_id: 'caption:standard',
-      overlay_type: 'caption',
     },
   ];
+}
+
+function extractOverlayStyleFromMoment(m) {
+  const caption = extractCaptionFromMoment(m);
+  if (Array.isArray(m.overlays) && m.overlays.length > 0) {
+    const ov = m.overlays[0];
+    const d = ov?.data || {};
+    const icon = typeof d.icon === 'string' ? d.icon : d.icon?.data || '';
+    const colors = Array.isArray(d.background?.colors) ? d.background.colors : [];
+    const textColor = d.text_color || '#FFFFFF';
+    return { caption: d.text || caption, icon, colors, textColor, overlayId: ov.overlay_id || '' };
+  }
+  return { caption, icon: '', colors: [], textColor: '#FFFFFF', overlayId: '' };
 }
 
 function extractCaptionFromMoment(m) {
@@ -1246,7 +1303,7 @@ app.post(
     const moments = raw.map((m) => {
       const author = userMap.get(m.user);
       const sec = m.date?._seconds || m.date?.seconds || 0;
-      const captionText = extractCaptionFromMoment(m);
+      const ovStyle = extractOverlayStyleFromMoment(m);
       return {
         id: m.canonical_uid || m.id || uuidv4(),
         user: m.user || '',
@@ -1256,7 +1313,10 @@ app.post(
         isOwner: Boolean(localId && m.user === localId),
         thumbnailUrl: m.thumbnail_url || m.image_url || '',
         videoUrl: m.video_url || '',
-        caption: captionText,
+        caption: ovStyle.caption,
+        overlayIcon: ovStyle.icon,
+        overlayColors: ovStyle.colors,
+        overlayTextColor: ovStyle.textColor,
         overlays: Array.isArray(m.overlays) ? m.overlays : [],
         createdAt: sec ? new Date(sec * 1000).toISOString() : new Date().toISOString(),
         timestampSec: sec,
@@ -1468,16 +1528,31 @@ async function uploadToFirebaseStorage({ bucket, objectPath, buffer, contentType
 
 app.post(
   '/api/locket/upload',
-  upload.single('media'),
+  upload.fields([
+    { name: 'media', maxCount: 1 },
+    { name: 'thumbnail', maxCount: 1 },
+  ]),
   asyncHandler(async (req, res) => {
-    if (!req.file) return res.status(400).json({ error: 'Thiếu file ảnh/video để đẩy lên Locket.' });
+    const mediaFile = req.files?.media?.[0];
+    const thumbFile = req.files?.thumbnail?.[0] || null;
+    if (!mediaFile) return res.status(400).json({ error: 'Thiếu file ảnh/video để đẩy lên Locket.' });
     const idToken = String(req.body.idToken || '').trim();
     const localId = String(req.body.localId || '').trim();
     const caption = String(req.body.caption || '').trim().slice(0, 120);
     const captionStyle = String(req.body.captionStyle || 'gold').trim();
     const appCheckToken = String(req.body.appCheckToken || '').trim();
+    const isPrivate = req.body.isPrivate === 'true' || req.body.isPrivate === true;
     if (!idToken || !localId) {
       return res.status(401).json({ error: 'Thiếu idToken hoặc localId của tài khoản Locket.' });
+    }
+
+    let customOverlay = null;
+    if (req.body.overlayJson) {
+      try {
+        customOverlay = JSON.parse(req.body.overlayJson);
+      } catch {
+        customOverlay = null;
+      }
     }
 
     let recipients = [];
@@ -1492,36 +1567,67 @@ app.post(
       }
     }
 
-    const isVideo = req.file.mimetype.startsWith('video/');
-    const mime = isVideo ? 'video/mp4' : 'image/webp';
-    const ext = isVideo ? 'mp4' : 'webp';
-    const fileName = `${randomAlnum(20)}.${ext}`;
-    const objectPath = isVideo
-      ? `users/${localId}/moments/videos/${fileName}`
-      : `users/${localId}/moments/thumbnails/${fileName}`;
-
-    const candidateBuckets = isVideo ? ['locket-video'] : ['locket-img'];
-
-    let uploaded = null;
+    const isVideo = mediaFile.mimetype.startsWith('video/');
+    let thumbnailPublicUrl = '';
+    let videoPublicUrl = '';
     const bucketErrors = [];
-    for (const bucket of candidateBuckets) {
-      const attempt = await uploadToFirebaseStorage({
-        bucket,
-        objectPath,
-        buffer: req.file.buffer,
-        contentType: mime,
+
+    if (isVideo) {
+      // Upload video to locket-video
+      const vidPath = `users/${localId}/moments/videos/${randomAlnum(20)}.mp4`;
+      const vidAttempt = await uploadToFirebaseStorage({
+        bucket: 'locket-video',
+        objectPath: vidPath,
+        buffer: mediaFile.buffer,
+        contentType: 'video/mp4',
         idToken,
         localId,
         appCheckToken,
       });
-      if (attempt.ok) {
-        uploaded = attempt;
-        break;
+      if (!vidAttempt.ok) {
+        bucketErrors.push(vidAttempt.error);
+      } else {
+        videoPublicUrl = vidAttempt.publicUrl;
       }
-      bucketErrors.push(attempt.error);
+
+      // Upload extracted WebP thumbnail (if provided) to locket-img
+      if (thumbFile && videoPublicUrl) {
+        const thumbPath = `users/${localId}/moments/thumbnails/${randomAlnum(20)}.webp`;
+        const thumbAttempt = await uploadToFirebaseStorage({
+          bucket: 'locket-img',
+          objectPath: thumbPath,
+          buffer: thumbFile.buffer,
+          contentType: 'image/webp',
+          idToken,
+          localId,
+          appCheckToken,
+        });
+        if (thumbAttempt.ok) {
+          thumbnailPublicUrl = thumbAttempt.publicUrl;
+        } else {
+          bucketErrors.push(thumbAttempt.error);
+        }
+      }
+      if (!thumbnailPublicUrl) thumbnailPublicUrl = videoPublicUrl;
+    } else {
+      const imgPath = `users/${localId}/moments/thumbnails/${randomAlnum(20)}.webp`;
+      const imgAttempt = await uploadToFirebaseStorage({
+        bucket: 'locket-img',
+        objectPath: imgPath,
+        buffer: mediaFile.buffer,
+        contentType: 'image/webp',
+        idToken,
+        localId,
+        appCheckToken,
+      });
+      if (imgAttempt.ok) {
+        thumbnailPublicUrl = imgAttempt.publicUrl;
+      } else {
+        bucketErrors.push(imgAttempt.error);
+      }
     }
 
-    if (!uploaded) {
+    if (!thumbnailPublicUrl) {
       const claims = inspectJwtPayload(idToken);
       const nowSec = Math.floor(Date.now() / 1000);
       const tokenDiag = claims
@@ -1539,23 +1645,23 @@ app.post(
     };
     if (appCheckToken) postHeaders['X-Firebase-AppCheck'] = appCheckToken;
 
-    const sentToAll = recipients.length === 0;
-    const overlays = buildLocketOverlay(caption, captionStyle);
+    const sentToAll = !isPrivate && recipients.length === 0;
+    const overlays = buildLocketOverlay(caption, captionStyle, customOverlay);
 
     const postDataBody = {
-      thumbnail_url: uploaded.publicUrl,
+      thumbnail_url: thumbnailPublicUrl,
       overlays,
-      sent_to_self_only: false,
+      sent_to_self_only: isPrivate,
       sent_to_all: sentToAll,
-      recipients: sentToAll ? [] : recipients,
+      recipients: isPrivate || sentToAll ? [] : recipients,
       md5,
       analytics: buildLocketAnalytics(localId),
     };
     if (caption && overlays.length === 0) {
       postDataBody.caption = caption;
     }
-    if (isVideo) {
-      postDataBody.video_url = uploaded.publicUrl;
+    if (videoPublicUrl) {
+      postDataBody.video_url = videoPublicUrl;
     }
 
     const postRes = await fetch('https://api.locketcamera.com/postMomentV2', {
@@ -1586,9 +1692,9 @@ app.post(
 
     res.status(201).json({
       ok: true,
-      bucket: uploaded.bucket,
-      variant: uploaded.variant,
-      mediaUrl: uploaded.publicUrl,
+      bucket: isVideo ? 'locket-video' : 'locket-img',
+      mediaUrl: videoPublicUrl || thumbnailPublicUrl,
+      thumbnailUrl: thumbnailPublicUrl,
       locketResult: postData.result || postData,
     });
   })
