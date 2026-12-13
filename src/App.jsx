@@ -54,6 +54,24 @@ const AVATAR_CHOICES = ['👑', '⚡', '🔥', '🦊', '🐱', '🌙', '🎧', '
 const QUICK_REACTIONS = ['❤️', '🔥', '😂', '🥹', '✨'];
 const LOCKET_BRIDGE_KEY = 'locket_bridge_session_v1';
 const THEME_STORAGE_KEY = 'locket_gold_camera_theme';
+const INSTALL_DISMISSED_KEY = 'locket_install_banner_dismissed_v1';
+
+function detectInstallEnv() {
+  if (typeof window === 'undefined') {
+    return { isStandalone: false, isIOS: false, isInAppBrowser: false, isIOSSafari: false };
+  }
+  const ua = navigator.userAgent || '';
+  const isStandalone =
+    window.matchMedia?.('(display-mode: standalone)')?.matches ||
+    window.navigator.standalone === true;
+  const isIOS =
+    /iphone|ipad|ipod/i.test(ua) ||
+    (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  const isInAppBrowser = /FBAN|FBAV|Instagram|Zalo|Line|TikTok|Messenger|MicroMessenger/i.test(ua);
+  const isIOSSafari =
+    isIOS && /safari/i.test(ua) && !/crios|fxios|edgios|opios/i.test(ua) && !isInAppBrowser;
+  return { isStandalone, isIOS, isInAppBrowser, isIOSSafari };
+}
 
 function loadLocketSession() {
   try {
@@ -209,6 +227,12 @@ export default function App() {
   const [showFriendsSheet, setShowFriendsSheet] = useState(false);
   const [showProfileSheet, setShowProfileSheet] = useState(false);
   const [showWidgetBox, setShowWidgetBox] = useState(false);
+  const [installEnv, setInstallEnv] = useState(() => detectInstallEnv());
+  const [deferredInstallPrompt, setDeferredInstallPrompt] = useState(null);
+  const [showInstallSheet, setShowInstallSheet] = useState(false);
+  const [installBannerDismissed, setInstallBannerDismissed] = useState(
+    () => localStorage.getItem(INSTALL_DISMISSED_KEY) === '1'
+  );
   const [friendSearch, setFriendSearch] = useState('');
   const [themeId, setThemeId] = useState(() => localStorage.getItem(THEME_STORAGE_KEY) || 'gold');
 
@@ -348,6 +372,51 @@ export default function App() {
   useEffect(() => {
     loadSession();
   }, []);
+
+  // Capture Android/Chrome native PWA install prompt & detect standalone install
+  useEffect(() => {
+    const onBeforeInstall = (e) => {
+      e.preventDefault();
+      setDeferredInstallPrompt(e);
+    };
+    const onInstalled = () => {
+      setDeferredInstallPrompt(null);
+      setShowInstallSheet(false);
+      setInstallEnv((prev) => ({ ...prev, isStandalone: true }));
+      showToast('Đã thêm ra màn hình chính');
+    };
+    window.addEventListener('beforeinstallprompt', onBeforeInstall);
+    window.addEventListener('appinstalled', onInstalled);
+    return () => {
+      window.removeEventListener('beforeinstallprompt', onBeforeInstall);
+      window.removeEventListener('appinstalled', onInstalled);
+    };
+  }, []);
+
+  async function handleTriggerInstall() {
+    if (deferredInstallPrompt) {
+      try {
+        deferredInstallPrompt.prompt();
+        const choice = await deferredInstallPrompt.userChoice;
+        if (choice?.outcome === 'accepted') {
+          setDeferredInstallPrompt(null);
+          return;
+        }
+      } catch {
+        // fall through to guide sheet
+      }
+    }
+    setShowInstallSheet(true);
+  }
+
+  function dismissInstallBanner() {
+    setInstallBannerDismissed(true);
+    try {
+      localStorage.setItem(INSTALL_DISMISSED_KEY, '1');
+    } catch {
+      // ignore
+    }
+  }
 
   useEffect(() => {
     if (me) loadMoments();
@@ -1223,6 +1292,81 @@ export default function App() {
     return () => cancelAnimationFrame(raf);
   }, [view, focusMomentId]);
 
+  const renderInstallSheet = () => {
+    if (!showInstallSheet) return null;
+    const isIOS = installEnv.isIOS;
+    const needExternalBrowser = installEnv.isInAppBrowser || (isIOS && !installEnv.isIOSSafari);
+    return (
+      <div className="sheet-backdrop" onClick={() => setShowInstallSheet(false)}>
+        <div className="sheet-card" onClick={(e) => e.stopPropagation()}>
+          <div className="sheet-handle" />
+          <div className="row-between">
+            <div className="row" style={{ gap: 10 }}>
+              <img src="/icon.svg" alt="" style={{ width: 36, height: 36, borderRadius: 10 }} />
+              <span style={{ fontWeight: 800, fontSize: 16 }}>Thêm vào màn hình chính</span>
+            </div>
+            <button
+              className="icon-btn"
+              style={{ width: 34, height: 34 }}
+              onClick={() => setShowInstallSheet(false)}
+              aria-label="Đóng"
+            >
+              <X size={16} />
+            </button>
+          </div>
+
+          {needExternalBrowser ? (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+              <div className="install-step-card">
+                <span className="install-step-num">1</span>
+                <span>Mở link bằng {isIOS ? 'Safari' : 'Chrome'}</span>
+              </div>
+              <div className="install-step-card">
+                <span className="install-step-num">2</span>
+                <span>
+                  {isIOS
+                    ? 'Bấm Chia sẻ (□↑) → Thêm vào MH chính'
+                    : 'Bấm ⋮ góc trên → Thêm vào MH chính'}
+                </span>
+              </div>
+              <button
+                className="locket-btn-pill"
+                style={{ height: 46, fontSize: 14.5 }}
+                onClick={() => copyText('appUrl', window.location.origin)}
+              >
+                <Copy size={15} /> Copy link mở bằng {isIOS ? 'Safari' : 'Chrome'}
+              </button>
+            </div>
+          ) : isIOS ? (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+              <div className="install-step-card">
+                <span className="install-step-num">1</span>
+                <span>
+                  Bấm nút Chia sẻ <Share2 size={15} style={{ verticalAlign: -2, marginLeft: 4 }} /> ở thanh dưới Safari
+                </span>
+              </div>
+              <div className="install-step-card">
+                <span className="install-step-num">2</span>
+                <span>Chọn “Thêm vào MH chính” → Thêm</span>
+              </div>
+            </div>
+          ) : (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+              <div className="install-step-card">
+                <span className="install-step-num">1</span>
+                <span>Bấm dấu ⋮ ở góc trên phải trình duyệt</span>
+              </div>
+              <div className="install-step-card">
+                <span className="install-step-num">2</span>
+                <span>Chọn “Cài đặt ứng dụng” hoặc “Thêm vào MH chính”</span>
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  };
+
   // === LOADING / AUTH ===
   if (!authReady) {
     return (
@@ -1250,6 +1394,16 @@ export default function App() {
                 Đăng nhập
                 <ArrowRight size={18} />
               </button>
+              {!installEnv.isStandalone && (
+                <button
+                  type="button"
+                  className="install-pill-outline"
+                  onClick={handleTriggerInstall}
+                >
+                  <Smartphone size={16} color="#ffb800" />
+                  <span>Thêm vào màn hình chính</span>
+                </button>
+              )}
               <button className="locket-btn-ghost" onClick={() => setLoginScreen('local')}>
                 Tài khoản khác
               </button>
@@ -1469,6 +1623,7 @@ export default function App() {
             </button>
           </form>
         )}
+        {renderInstallSheet()}
       </div>
     );
   }
@@ -1577,6 +1732,34 @@ export default function App() {
       </header>
 
       <main className="stage-wrap">
+        {!installEnv.isStandalone && !installBannerDismissed && view === 'camera' && !draft && (
+          <div className="install-banner">
+            <div className="row" style={{ gap: 8, minWidth: 0 }}>
+              <img src="/icon.svg" alt="" style={{ width: 26, height: 26, borderRadius: 7 }} />
+              <span style={{ fontSize: 13, fontWeight: 700, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                Thêm ra màn hình chính
+              </span>
+            </div>
+            <div className="row" style={{ gap: 6, flexShrink: 0 }}>
+              <button
+                className="btn-gold"
+                style={{ width: 'auto', padding: '6px 13px', fontSize: 12.5, borderRadius: 999 }}
+                onClick={handleTriggerInstall}
+              >
+                Cài app
+              </button>
+              <button
+                className="icon-btn"
+                style={{ width: 28, height: 28 }}
+                onClick={dismissInstallBanner}
+                aria-label="Ẩn"
+              >
+                <X size={13} />
+              </button>
+            </div>
+          </div>
+        )}
+
         {lastLocketError && (
           <div
             className="panel"
@@ -3157,6 +3340,19 @@ export default function App() {
               </div>
             )}
 
+            {!installEnv.isStandalone && (
+              <button
+                className="install-pill-outline"
+                onClick={() => {
+                  setShowProfileSheet(false);
+                  handleTriggerInstall();
+                }}
+              >
+                <Smartphone size={15} color={activeTheme.accent} />
+                <span>Thêm vào màn hình chính</span>
+              </button>
+            )}
+
             <button
               className="btn-secondary"
               style={{ width: '100%', color: '#ff6b6b', borderColor: 'rgba(255,77,79,0.22)' }}
@@ -3167,6 +3363,8 @@ export default function App() {
           </div>
         </div>
       )}
+
+      {renderInstallSheet()}
     </div>
   );
 }
