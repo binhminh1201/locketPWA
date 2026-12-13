@@ -1,9 +1,12 @@
+import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import cors from 'cors';
 import express from 'express';
+import ffmpegPath from 'ffmpeg-static';
 import multer from 'multer';
 import { v4 as uuidv4 } from 'uuid';
 
@@ -529,7 +532,7 @@ async function deleteMediaFile(moment) {
 // ============================================================================
 const upload = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: 25 * 1024 * 1024 },
+  limits: { fileSize: 60 * 1024 * 1024 },
   fileFilter: (_req, file, cb) => {
     if (file.mimetype.startsWith('image/') || file.mimetype.startsWith('video/')) {
       cb(null, true);
@@ -1526,6 +1529,158 @@ async function uploadToFirebaseStorage({ bucket, objectPath, buffer, contentType
   return { ok: false, error: errors.join(' ; ') };
 }
 
+function runFfmpeg(args) {
+  return new Promise((resolve, reject) => {
+    if (!ffmpegPath) return reject(new Error('FFmpeg binary not available'));
+    const proc = spawn(ffmpegPath, args, { windowsHide: true });
+    let stderr = '';
+    proc.stderr.on('data', (chunk) => {
+      stderr += chunk.toString();
+      if (stderr.length > 16000) stderr = stderr.slice(-16000);
+    });
+    proc.on('error', reject);
+    proc.on('close', (code) => resolve({ code, stderr }));
+  });
+}
+
+async function prepareVideoForLocket(inputBuffer, originalName = 'clip.mp4', mimetype = 'video/mp4') {
+  const LOCKET_MAX_VIDEO_BYTES = 6_200_000; // Locket hard limit is 6,291,455 bytes
+  const tmpId = `lkvid_${Date.now()}_${uuidv4().slice(0, 8)}`;
+  const inExt = path.extname(originalName || '').toLowerCase() || '.mp4';
+  const inPath = path.join(os.tmpdir(), `${tmpId}_in${inExt}`);
+  const thumbPath = path.join(os.tmpdir(), `${tmpId}_thumb.webp`);
+  const outPath = path.join(os.tmpdir(), `${tmpId}_out.mp4`);
+
+  fs.writeFileSync(inPath, inputBuffer);
+
+  try {
+    // 1. Probe duration & audio
+    const probe = await runFfmpeg(['-i', inPath]);
+    const durMatch = probe.stderr.match(/Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/);
+    let duration = 8;
+    if (durMatch) {
+      duration =
+        Number(durMatch[1]) * 3600 + Number(durMatch[2]) * 60 + Number(durMatch[3]);
+      if (!Number.isFinite(duration) || duration <= 0.2) duration = 5;
+    }
+    const hasAudio = probe.stderr.includes('Audio:');
+
+    // 2. Always extract crisp 1020x1020 square WebP thumbnail
+    const seekSec = Math.min(0.5, duration / 3).toFixed(2);
+    await runFfmpeg([
+      '-y',
+      '-ss',
+      seekSec,
+      '-i',
+      inPath,
+      '-vframes',
+      '1',
+      '-vf',
+      'crop=min(iw\\,ih):min(iw\\,ih),scale=1020:1020',
+      '-c:v',
+      'libwebp',
+      '-q:v',
+      '82',
+      thumbPath,
+    ]);
+    const thumbBuffer = fs.existsSync(thumbPath) ? fs.readFileSync(thumbPath) : null;
+
+    // 3. Compress & normalize to 1:1 H.264/AAC MP4 if >= 5.6MB or non-MP4 (e.g. iOS .mov/.webm)
+    const isMp4 = mimetype === 'video/mp4' && inExt === '.mp4';
+    const needsTranscode = inputBuffer.length >= 5_600_000 || !isMp4;
+    let videoBuffer = inputBuffer;
+
+    if (needsTranscode) {
+      const targetBytes = 5_100_000;
+      const totalKbps = Math.floor((targetBytes * 8) / Math.max(duration, 1) / 1000);
+      const audioKbps = hasAudio ? (duration > 60 ? 64 : 96) : 0;
+      const videoKbps = Math.max(180, Math.min(2800, Math.floor(totalKbps * 0.88 - audioKbps)));
+      const scaleDim = duration > 45 ? 540 : 720;
+
+      const args = [
+        '-y',
+        '-i',
+        inPath,
+        '-vf',
+        `crop=min(iw\\,ih):min(iw\\,ih),scale=${scaleDim}:${scaleDim}`,
+        '-c:v',
+        'libx264',
+        '-preset',
+        'veryfast',
+        '-pix_fmt',
+        'yuv420p',
+        '-b:v',
+        `${videoKbps}k`,
+        '-maxrate',
+        `${Math.floor(videoKbps * 1.15)}k`,
+        '-bufsize',
+        `${videoKbps * 2}k`,
+        '-r',
+        duration > 60 ? '24' : '30',
+        '-movflags',
+        '+faststart',
+      ];
+      if (hasAudio) {
+        args.push('-c:a', 'aac', '-b:a', `${audioKbps}k`, '-ac', '2');
+      } else {
+        args.push('-an');
+      }
+      args.push(outPath);
+
+      const enc = await runFfmpeg(args);
+      if (enc.code === 0 && fs.existsSync(outPath)) {
+        videoBuffer = fs.readFileSync(outPath);
+      }
+
+      // Hard safety pass if still >= 6.2 MB
+      if (videoBuffer.length >= LOCKET_MAX_VIDEO_BYTES) {
+        const safeVideoKbps = Math.max(120, Math.floor(videoKbps * 0.62));
+        const safeArgs = [
+          '-y',
+          '-i',
+          inPath,
+          '-vf',
+          'crop=min(iw\\,ih):min(iw\\,ih),scale=480:480',
+          '-c:v',
+          'libx264',
+          '-preset',
+          'veryfast',
+          '-pix_fmt',
+          'yuv420p',
+          '-b:v',
+          `${safeVideoKbps}k`,
+          '-maxrate',
+          `${safeVideoKbps}k`,
+          '-bufsize',
+          `${safeVideoKbps * 2}k`,
+          '-r',
+          '24',
+          '-movflags',
+          '+faststart',
+          ...(hasAudio ? ['-c:a', 'aac', '-b:a', '48k', '-ac', '1'] : ['-an']),
+          outPath,
+        ];
+        const enc2 = await runFfmpeg(safeArgs);
+        if (enc2.code === 0 && fs.existsSync(outPath)) {
+          videoBuffer = fs.readFileSync(outPath);
+        }
+      }
+    }
+
+    return { videoBuffer, thumbBuffer, duration };
+  } finally {
+    for (const p of [inPath, thumbPath, outPath]) {
+      if (fs.existsSync(p)) {
+        try {
+          fs.unlinkSync(p);
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+}
+
 app.post(
   '/api/locket/upload',
   upload.fields([
@@ -1573,12 +1728,33 @@ app.post(
     const bucketErrors = [];
 
     if (isVideo) {
-      // Upload video to locket-video
+      // Auto-compress to <6MB 1:1 H.264 MP4 + extract guaranteed WebP thumbnail via FFmpeg
+      let finalVideoBuf = mediaFile.buffer;
+      let finalThumbBuf = thumbFile?.buffer || null;
+      try {
+        const prep = await prepareVideoForLocket(
+          mediaFile.buffer,
+          mediaFile.originalname,
+          mediaFile.mimetype
+        );
+        finalVideoBuf = prep.videoBuffer;
+        if (prep.thumbBuffer) finalThumbBuf = prep.thumbBuffer;
+      } catch (e) {
+        console.warn('[locket-gold] ffmpeg prep warning:', e.message);
+      }
+
+      if (finalVideoBuf.length >= 6_291_456) {
+        return res.status(413).json({
+          error: `Video sau khi nén vẫn còn ${(finalVideoBuf.length / 1024 / 1024).toFixed(2)} MB (vượt giới hạn 6 MB của Locket). Hãy chọn video ngắn hơn.`,
+        });
+      }
+
+      // 1. Upload video to locket-video
       const vidPath = `users/${localId}/moments/videos/${randomAlnum(20)}.mp4`;
       const vidAttempt = await uploadToFirebaseStorage({
         bucket: 'locket-video',
         objectPath: vidPath,
-        buffer: mediaFile.buffer,
+        buffer: finalVideoBuf,
         contentType: 'video/mp4',
         idToken,
         localId,
@@ -1590,13 +1766,13 @@ app.post(
         videoPublicUrl = vidAttempt.publicUrl;
       }
 
-      // Upload extracted WebP thumbnail (if provided) to locket-img
-      if (thumbFile && videoPublicUrl) {
+      // 2. Upload WebP thumbnail to locket-img (REQUIRED by Locket postMomentV2)
+      if (finalThumbBuf && videoPublicUrl) {
         const thumbPath = `users/${localId}/moments/thumbnails/${randomAlnum(20)}.webp`;
         const thumbAttempt = await uploadToFirebaseStorage({
           bucket: 'locket-img',
           objectPath: thumbPath,
-          buffer: thumbFile.buffer,
+          buffer: finalThumbBuf,
           contentType: 'image/webp',
           idToken,
           localId,
@@ -1608,7 +1784,11 @@ app.post(
           bucketErrors.push(thumbAttempt.error);
         }
       }
-      if (!thumbnailPublicUrl) thumbnailPublicUrl = videoPublicUrl;
+      if (!thumbnailPublicUrl && videoPublicUrl) {
+        return res.status(502).json({
+          error: `Không trích/đẩy được ảnh thumbnail WebP cho video: ${bucketErrors.join(' | ')}`,
+        });
+      }
     } else {
       const imgPath = `users/${localId}/moments/thumbnails/${randomAlnum(20)}.webp`;
       const imgAttempt = await uploadToFirebaseStorage({

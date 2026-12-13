@@ -609,18 +609,12 @@ export default function App() {
     if (!draft) return;
     setUploading(true);
     try {
+      if (draft.type === 'video') {
+        showToast('Đang nén video chuẩn Locket (<6MB) & tải lên...');
+      }
       const { mediaBlob, mediaName, thumbBlob } = await buildPreparedMedia();
 
-      // 1. Save to PWA (Supabase + Cloudinary + Widget)
-      const pwaForm = new FormData();
-      pwaForm.append('media', mediaBlob, mediaName);
-      pwaForm.append('caption', resolvedOverlay.text);
-      pwaForm.append('captionStyle', selectedPresetKey);
-      pwaForm.append('filter', filterId);
-      pwaForm.append('recipients', JSON.stringify(['all']));
-      await api.uploadMoment(pwaForm);
-
-      // 2. Push natively to Locket Original
+      // 1. Push natively to Locket Original FIRST (avoids Cloudinary 10MB free cap blocking large videos)
       let locketSynced = false;
       let locketErr = '';
       if (locketSession && syncToLocket) {
@@ -645,6 +639,25 @@ export default function App() {
         }
       }
 
+      // 2. Mirror lightweight media to PWA/Widget (for videos > 8MB, mirror thumbnail so Widget updates without hitting Cloudinary cap)
+      try {
+        const pwaBlob =
+          draft.type === 'video' && mediaBlob.size > 8_000_000 && thumbBlob ? thumbBlob : mediaBlob;
+        const pwaName =
+          pwaBlob === thumbBlob ? `thumb_${Date.now()}.webp` : mediaName;
+        if (pwaBlob.size <= 9_500_000) {
+          const pwaForm = new FormData();
+          pwaForm.append('media', pwaBlob, pwaName);
+          pwaForm.append('caption', resolvedOverlay.text);
+          pwaForm.append('captionStyle', selectedPresetKey);
+          pwaForm.append('filter', filterId);
+          pwaForm.append('recipients', JSON.stringify(['all']));
+          await api.uploadMoment(pwaForm);
+        }
+      } catch {
+        // never fail main Locket post if secondary PWA backup fails
+      }
+
       clearDraft();
       await loadMoments();
       if (locketSynced) {
@@ -653,10 +666,10 @@ export default function App() {
         setFeedSource('locket');
         setSelectedFriendUid('all');
         setView('feed');
-        showToast('Đã gửi lên Locket gốc 👑');
+        showToast(draft.type === 'video' ? 'Đã đăng Video lên Locket gốc 👑' : 'Đã gửi lên Locket gốc 👑');
       } else if (locketErr) {
         setLastLocketError(locketErr);
-        showToast('Lỗi đẩy Locket gốc (xem chi tiết)');
+        showToast('Lỗi đẩy Locket gốc (xem khung đỏ)');
       } else {
         setView('feed');
         showToast('Đã đăng lên PWA & Widget!');
@@ -1248,7 +1261,9 @@ export default function App() {
                     }}
                   >
                     <Crown size={12} />
-                    {draft.type === 'video' ? 'Video Gold' : 'Gold Studio'}
+                    {draft.type === 'video'
+                      ? `Video Gold${draft.file ? ` · ${(draft.file.size / 1024 / 1024).toFixed(1)} MB` : ''}`
+                      : 'Gold Studio'}
                   </div>
                 )}
               </div>
