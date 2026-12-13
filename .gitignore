@@ -5,3 +5,5 @@ data/
 *.log
 neon-omni/
 neon-omni.zip
+*.apk
+*.xapk

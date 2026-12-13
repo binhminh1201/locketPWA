@@ -28,9 +28,15 @@ const CLOUDINARY_KEY = process.env.CLOUDINARY_API_KEY || '';
 const CLOUDINARY_SECRET = process.env.CLOUDINARY_API_SECRET || '';
 const USE_CLOUDINARY = Boolean(CLOUDINARY_CLOUD && CLOUDINARY_KEY && CLOUDINARY_SECRET);
 
-const DEFAULT_LOCKET_API_KEY = (process.env.LOCKET_FIREBASE_API_KEY || '').trim();
+const DEFAULT_LOCKET_API_KEY = (
+  process.env.LOCKET_FIREBASE_API_KEY || 'AIzaSyB5dTd-xiLD5dEfWq5OpptnQtnMpE0W0u8'
+).trim();
+const LOCKET_FIREBASE_HEADERS = {
+  'X-Android-Package': process.env.LOCKET_ANDROID_PACKAGE || 'com.locket.Locket',
+  'X-Android-Cert': process.env.LOCKET_ANDROID_CERT || '187A27D3D7364A044307F56E66230F973DCCD5B7',
+};
 const LOCKET_HEADERS_BASE = {
-  'User-Agent': 'Locket/1.0 (iOS)',
+  'User-Agent': 'Locket/1.247.3 (Android)',
   'Content-Type': 'application/json',
 };
 
@@ -856,7 +862,7 @@ app.post(
       `https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=${encodeURIComponent(apiKey)}`,
       {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...LOCKET_FIREBASE_HEADERS },
         body: JSON.stringify({ email, password, returnSecureToken: true }),
       }
     );
@@ -979,7 +985,10 @@ app.post(
       `https://securetoken.googleapis.com/v1/token?key=${encodeURIComponent(apiKey)}`,
       {
         method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+          ...LOCKET_FIREBASE_HEADERS,
+        },
         body: new URLSearchParams({ grant_type: 'refresh_token', refresh_token: refreshToken }),
       }
     );
