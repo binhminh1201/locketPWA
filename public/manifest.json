@@ -1,7 +1,7 @@
 {
-  "name": "Locket Gold Studio",
-  "short_name": "Locket Gold",
-  "description": "Personal Locket-style photo & video sharing PWA with custom upload studio and home widget API.",
+  "name": "Locket",
+  "short_name": "Locket",
+  "description": "Locket Gold PWA",
   "start_url": "/",
   "display": "standalone",
   "orientation": "portrait",

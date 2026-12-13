@@ -567,6 +567,12 @@ function recordUploadDiag(entry) {
   if (recentLocketUploads.length > 5) recentLocketUploads.length = 5;
 }
 
+const recentFeedDiag = []; // Non-sensitive feed/history diagnostics (max 5)
+function recordFeedDiag(entry) {
+  recentFeedDiag.unshift({ at: new Date().toISOString(), ...entry });
+  if (recentFeedDiag.length > 5) recentFeedDiag.length = 5;
+}
+
 const app = express();
 app.use(cors());
 app.use(express.json({ limit: '2mb' }));
@@ -598,6 +604,7 @@ app.get(
       media: USE_CLOUDINARY ? 'cloudinary' : 'local',
       ...stats,
       recentLocketUploads,
+      recentFeedDiag,
     });
   })
 );
@@ -1286,16 +1293,210 @@ app.post(
   })
 );
 
+function decodeFirestoreValue(val) {
+  if (!val || typeof val !== 'object') return null;
+  if ('stringValue' in val) return val.stringValue;
+  if ('integerValue' in val) return Number(val.integerValue);
+  if ('doubleValue' in val) return Number(val.doubleValue);
+  if ('booleanValue' in val) return Boolean(val.booleanValue);
+  if ('nullValue' in val) return null;
+  if ('timestampValue' in val) {
+    const ms = Date.parse(val.timestampValue);
+    return {
+      iso: val.timestampValue,
+      _seconds: Number.isFinite(ms) ? Math.floor(ms / 1000) : 0,
+    };
+  }
+  if ('arrayValue' in val) {
+    const arr = val.arrayValue?.values;
+    return Array.isArray(arr) ? arr.map(decodeFirestoreValue) : [];
+  }
+  if ('mapValue' in val) {
+    const fields = val.mapValue?.fields || {};
+    const out = {};
+    for (const [k, v] of Object.entries(fields)) {
+      out[k] = decodeFirestoreValue(v);
+    }
+    return out;
+  }
+  return null;
+}
+
+function decodeFirestoreDoc(doc) {
+  if (!doc || !doc.fields) return null;
+  const out = {};
+  for (const [k, v] of Object.entries(doc.fields)) {
+    out[k] = decodeFirestoreValue(v);
+  }
+  const docId = String(doc.name || '').split('/').pop() || '';
+  if (!out.canonical_uid && !out.id && docId) out.id = docId;
+  if (!out.canonical_uid && docId) out.canonical_uid = docId;
+  return out;
+}
+
+function extractMomentTimestamp(m) {
+  if (!m) return { sec: 0, iso: '' };
+  const d = m.date;
+  if (typeof d === 'string') {
+    const ms = Date.parse(d);
+    return Number.isFinite(ms) ? { sec: Math.floor(ms / 1000), iso: new Date(ms).toISOString() } : { sec: 0, iso: '' };
+  }
+  if (d && typeof d === 'object') {
+    if (d.iso) {
+      const ms = Date.parse(d.iso);
+      return Number.isFinite(ms) ? { sec: Math.floor(ms / 1000), iso: d.iso } : { sec: 0, iso: '' };
+    }
+    const sec = Number(d._seconds ?? d.seconds ?? 0);
+    if (sec > 0) return { sec, iso: new Date(sec * 1000).toISOString() };
+  }
+  if (typeof d === 'number' && d > 0) {
+    const sec = d > 1e12 ? Math.floor(d / 1000) : Math.floor(d);
+    return { sec, iso: new Date(sec * 1000).toISOString() };
+  }
+  return { sec: 0, iso: '' };
+}
+
+async function fetchHistoryEntriesFromFirestore({
+  localId,
+  idToken,
+  targetUid = '',
+  cursorDate = '',
+  limit = 45,
+}) {
+  const baseUrl = `https://firestore.googleapis.com/v1/projects/locket-4252a/databases/locket/documents/history/${encodeURIComponent(localId)}`;
+  const authHeaders = {
+    Authorization: `Bearer ${idToken}`,
+    'Content-Type': 'application/json',
+  };
+
+  async function runQuery(withUserFilter, reqLimit) {
+    const structuredQuery = {
+      from: [{ collectionId: 'entries' }],
+      orderBy: [{ field: { fieldPath: 'date' }, direction: 'DESCENDING' }],
+      limit: reqLimit,
+    };
+    if (withUserFilter && targetUid && targetUid !== 'all') {
+      structuredQuery.where = {
+        fieldFilter: {
+          field: { fieldPath: 'user' },
+          op: 'EQUAL',
+          value: { stringValue: targetUid },
+        },
+      };
+    }
+    if (cursorDate) {
+      structuredQuery.startAt = {
+        values: [{ timestampValue: cursorDate }],
+        before: false,
+      };
+    }
+    const r = await fetch(`${baseUrl}:runQuery`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ structuredQuery }),
+    });
+    const text = await r.text().catch(() => '');
+    let parsed = null;
+    try {
+      parsed = text ? JSON.parse(text) : null;
+    } catch {
+      parsed = null;
+    }
+    return { ok: r.ok, status: r.status, parsed, text };
+  }
+
+  let qRes = await runQuery(Boolean(targetUid && targetUid !== 'all'), limit);
+
+  // If composite index (user + date) is missing on Firestore, fall back to unfiltered query & filter in memory
+  let filteredInMemory = false;
+  if (!qRes.ok && targetUid && targetUid !== 'all') {
+    qRes = await runQuery(false, Math.min(180, limit * 3));
+    filteredInMemory = true;
+  }
+
+  if (qRes.ok && Array.isArray(qRes.parsed)) {
+    const docs = [];
+    let oldestIso = '';
+    for (const row of qRes.parsed) {
+      if (!row?.document) continue;
+      const decoded = decodeFirestoreDoc(row.document);
+      if (!decoded) continue;
+      const { iso } = extractMomentTimestamp(decoded);
+      if (iso) oldestIso = iso;
+      if (filteredInMemory && targetUid && targetUid !== 'all' && decoded.user !== targetUid) {
+        continue;
+      }
+      if (decoded.thumbnail_url || decoded.image_url || decoded.video_url) {
+        docs.push(decoded);
+      }
+    }
+    const rawCount = qRes.parsed.filter((row) => row?.document).length;
+    return {
+      ok: true,
+      status: qRes.status,
+      entries: docs,
+      rawCount,
+      oldestIso,
+      hasMore: rawCount >= (filteredInMemory ? Math.min(180, limit * 3) : limit),
+    };
+  }
+
+  // Fallback: direct REST documents.list on databases/locket/documents/history/{localId}/entries
+  const qs = new URLSearchParams({ pageSize: String(Math.min(100, limit)), orderBy: 'date desc' });
+  const listRes = await fetch(`${baseUrl}/entries?${qs}`, {
+    headers: { Authorization: `Bearer ${idToken}` },
+  });
+  const listText = await listRes.text().catch(() => '');
+  let listData = {};
+  try {
+    listData = listText ? JSON.parse(listText) : {};
+  } catch {
+    listData = {};
+  }
+  if (listRes.ok && Array.isArray(listData.documents)) {
+    const docs = [];
+    let oldestIso = '';
+    for (const d of listData.documents) {
+      const decoded = decodeFirestoreDoc(d);
+      if (!decoded) continue;
+      const { iso } = extractMomentTimestamp(decoded);
+      if (iso) oldestIso = iso;
+      if (targetUid && targetUid !== 'all' && decoded.user !== targetUid) continue;
+      if (decoded.thumbnail_url || decoded.image_url || decoded.video_url) {
+        docs.push(decoded);
+      }
+    }
+    return {
+      ok: true,
+      status: listRes.status,
+      entries: docs,
+      rawCount: listData.documents.length,
+      oldestIso,
+      hasMore: Boolean(listData.nextPageToken),
+    };
+  }
+
+  return {
+    ok: false,
+    status: qRes.status || listRes.status,
+    entries: [],
+    rawCount: 0,
+    oldestIso: '',
+    hasMore: false,
+    error: (qRes.text || listText || 'Firestore history query failed').slice(0, 180),
+  };
+}
+
 app.post(
   '/api/locket/feed',
   asyncHandler(async (req, res) => {
     const idToken = String(req.body.idToken || '').trim();
     const localId = String(req.body.localId || '').trim();
     const appCheckToken = String(req.body.appCheckToken || '').trim();
-    const initialSyncToken = req.body.syncToken ? String(req.body.syncToken) : '';
+    const cursorDate = req.body.cursorDate ? String(req.body.cursorDate).trim() : '';
     const targetUid = req.body.targetUid ? String(req.body.targetUid).trim() : '';
     const allFriendUids = Array.isArray(req.body.allFriendUids) ? req.body.allFriendUids : [];
-    const maxPages = Math.max(1, Math.min(8, Number(req.body.pages || 3)));
+    const limit = Math.max(12, Math.min(80, Number(req.body.limit || 45)));
     if (!idToken) return res.status(401).json({ error: 'Thiếu Locket idToken.' });
 
     const headers = {
@@ -1304,81 +1505,68 @@ app.post(
     };
     if (appCheckToken) headers['X-Firebase-AppCheck'] = appCheckToken;
 
-    // When filtering a specific friend (or self), exclude other friends so Locket digs deep into that person's old history
     let excludedUsers = Array.isArray(req.body.excludedUsers) ? req.body.excludedUsers : [];
     if (targetUid && targetUid !== 'all' && allFriendUids.length > 0 && excludedUsers.length === 0) {
       excludedUsers = allFriendUids.filter((u) => u && u !== targetUid);
     }
 
+    // 1. Primary: real Locket full history archive from Firestore named DB "locket" -> history/{localId}/entries
+    const historyPromise = localId
+      ? fetchHistoryEntriesFromFirestore({ localId, idToken, targetUid, cursorDate, limit })
+      : Promise.resolve({ ok: false, status: 0, entries: [], rawCount: 0, oldestIso: '', hasMore: false });
+
+    // 2. Secondary (first page only): getLatestMomentV2 so brand-new moments appear immediately
+    const latestPromise = !cursorDate
+      ? (async () => {
+          try {
+            const lkRes = await fetch('https://api.locketcamera.com/getLatestMomentV2', {
+              method: 'POST',
+              headers,
+              body: JSON.stringify({
+                data: {
+                  excluded_users: excludedUsers,
+                  should_count_missed_moments: true,
+                  include_group_moments: true,
+                  analytics: buildLocketAnalytics(localId),
+                },
+              }),
+            });
+            const data = await lkRes.json().catch(() => ({}));
+            const batch = Array.isArray(data?.result?.data) ? data.result.data : [];
+            return { ok: lkRes.ok, status: lkRes.status, items: batch };
+          } catch {
+            return { ok: false, status: 0, items: [] };
+          }
+        })()
+      : Promise.resolve({ ok: true, status: 200, items: [] });
+
+    const [histResult, latestResult] = await Promise.all([historyPromise, latestPromise]);
+
     const collectedRaw = [];
     const seenIds = new Set();
-    let currentSync = initialSyncToken;
-    let reachedEnd = false;
 
-    for (let page = 0; page < maxPages; page++) {
-      const payloadData = {
-        excluded_users: excludedUsers,
-        should_count_missed_moments: true,
-        include_group_moments: true,
-        analytics: buildLocketAnalytics(localId),
-      };
-      if (currentSync) payloadData.sync_token = currentSync;
+    const pushMoment = (m) => {
+      if (!m) return;
+      const mid = m.canonical_uid || m.id || '';
+      if (mid && seenIds.has(mid)) return;
+      if (targetUid && targetUid !== 'all' && m.user && m.user !== targetUid) return;
+      if (!m.thumbnail_url && !m.image_url && !m.video_url) return;
+      if (mid) seenIds.add(mid);
+      collectedRaw.push(m);
+    };
 
-      const lkRes = await fetch('https://api.locketcamera.com/getLatestMomentV2', {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({ data: payloadData }),
-      });
-      const data = await lkRes.json().catch(() => ({}));
-      if (!lkRes.ok) {
-        if (page === 0) {
-          return res
-            .status(lkRes.status)
-            .json({ error: data.error?.message || `Locket API lỗi (${lkRes.status})` });
-        }
-        break;
-      }
+    for (const m of latestResult.items) pushMoment(m);
+    for (const m of histResult.entries) pushMoment(m);
 
-      const resultObj = data?.result || {};
-      if (resultObj.status === 304) {
-        reachedEnd = true;
-        break;
-      }
-
-      const batch = Array.isArray(resultObj.data) ? resultObj.data : [];
-      if (batch.length === 0) {
-        reachedEnd = true;
-        break;
-      }
-
-      let newInBatch = 0;
-      let lastUidInBatch = '';
-      for (const m of batch) {
-        const mid = m.canonical_uid || m.id || '';
-        if (mid) lastUidInBatch = mid;
-        if (mid && seenIds.has(mid)) continue;
-        if (mid) seenIds.add(mid);
-        newInBatch++;
-        if (!targetUid || targetUid === 'all' || m.user === targetUid) {
-          collectedRaw.push(m);
-        }
-      }
-
-      const serverNext = resultObj.sync_token || resultObj.page_token || lastUidInBatch;
-      if (!serverNext || serverNext === currentSync || newInBatch === 0) {
-        reachedEnd = true;
-        break;
-      }
-      currentSync = serverNext;
-      if (collectedRaw.length >= 120) break;
-    }
+    // Sort newest first by timestamp
+    collectedRaw.sort((a, b) => extractMomentTimestamp(b).sec - extractMomentTimestamp(a).sec);
 
     const authorUids = [...new Set(collectedRaw.map((m) => m.user).filter(Boolean))];
     const userMap = await resolveLocketUsersBatch(authorUids, idToken, appCheckToken);
 
     const moments = collectedRaw.map((m) => {
       const author = userMap.get(m.user);
-      const sec = m.date?._seconds || m.date?.seconds || 0;
+      const { sec, iso } = extractMomentTimestamp(m);
       const ovStyle = extractOverlayStyleFromMoment(m);
       return {
         id: m.canonical_uid || m.id || uuidv4(),
@@ -1394,15 +1582,35 @@ app.post(
         overlayColors: ovStyle.colors,
         overlayTextColor: ovStyle.textColor,
         overlays: Array.isArray(m.overlays) ? m.overlays : [],
-        createdAt: sec ? new Date(sec * 1000).toISOString() : new Date().toISOString(),
+        createdAt: iso || (sec ? new Date(sec * 1000).toISOString() : new Date().toISOString()),
         timestampSec: sec,
       };
     });
 
+    // Advance cursor strictly past the oldest entry returned so next page doesn't duplicate
+    let nextCursor = '';
+    if (histResult.oldestIso) {
+      const ms = Date.parse(histResult.oldestIso);
+      nextCursor = Number.isFinite(ms) ? new Date(ms - 1).toISOString() : histResult.oldestIso;
+    }
+
+    recordFeedDiag({
+      dbOk: histResult.ok,
+      dbStatus: histResult.status,
+      dbRaw: histResult.rawCount,
+      latestCount: latestResult.items.length,
+      returned: moments.length,
+      hasMore: histResult.hasMore,
+      target: targetUid ? 'user' : 'all',
+      paginated: Boolean(cursorDate),
+      err: histResult.error || '',
+    });
+
     res.json({
       moments,
-      syncToken: currentSync,
-      hasMore: !reachedEnd && Boolean(currentSync),
+      nextCursor,
+      hasMore: Boolean(histResult.hasMore && nextCursor),
+      source: histResult.ok ? 'firestore_locket_history' : 'latest_only',
     });
   })
 );

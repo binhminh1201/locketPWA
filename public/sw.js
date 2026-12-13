@@ -1,4 +1,4 @@
-const CACHE_NAME = 'locket-gold-v1';
+const CACHE_NAME = 'locket-gold-v2';
 const STATIC_ASSETS = ['/', '/manifest.json', '/icon.svg'];
 
 self.addEventListener('install', (event) => {

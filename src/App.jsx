@@ -98,12 +98,13 @@ function formatRelativeTime(iso) {
   const diffSec = Math.max(0, Math.floor((Date.now() - new Date(iso).getTime()) / 1000));
   if (diffSec < 60) return 'vừa xong';
   const min = Math.floor(diffSec / 60);
-  if (min < 60) return `${min} phút trước`;
+  if (min < 60) return `${min}p`;
   const hr = Math.floor(min / 60);
-  if (hr < 24) return `${hr} giờ trước`;
+  if (hr < 24) return `${hr}g`;
   const day = Math.floor(hr / 24);
-  if (day < 30) return `${day} ngày trước`;
-  return new Date(iso).toLocaleDateString('vi-VN');
+  if (day < 30) return `${day}ng`;
+  const d = new Date(iso);
+  return `${String(d.getDate()).padStart(2, '0')}/${String(d.getMonth() + 1).padStart(2, '0')}`;
 }
 
 function buildScriptableCode(jsonUrl, appUrl) {
@@ -194,13 +195,15 @@ export default function App() {
   const [moments, setMoments] = useState([]);
   const [lkFeed, setLkFeed] = useState(() => loadCachedFeed(loadLocketSession()?.localId));
   const [lkFeedLoading, setLkFeedLoading] = useState(false);
-  const [lkSyncToken, setLkSyncToken] = useState('');
+  const [lkNextCursor, setLkNextCursor] = useState('');
   const [lkHasMore, setLkHasMore] = useState(false);
   const [lkFriends, setLkFriends] = useState([]);
   const [lkSelf, setLkSelf] = useState(null);
   const [lkFriendsLoading, setLkFriendsLoading] = useState(false);
   const [feedSource, setFeedSource] = useState(() => (loadLocketSession() ? 'locket' : 'pwa'));
   const [selectedFriendUid, setSelectedFriendUid] = useState('all');
+  const [focusMomentId, setFocusMomentId] = useState('');
+  const swipeStartYRef = useRef(null);
 
   // Floating Reaction Bursts: { [momentId]: [{ id, emoji, left }] }
   const [bursts, setBursts] = useState({});
@@ -476,7 +479,7 @@ export default function App() {
 
   async function loadLocketFeed(
     explicitSession = null,
-    { append = false, targetUid = 'all', pages = 3, friendUidsOverride = null } = {}
+    { append = false, targetUid = 'all', limit = 45, friendUidsOverride = null } = {}
   ) {
     const sess = explicitSession || (await ensureFreshLocketSession());
     if (!sess) return [];
@@ -487,10 +490,10 @@ export default function App() {
         idToken: sess.idToken,
         localId: sess.localId,
         appCheckToken: sess.appCheckToken || undefined,
-        syncToken: append ? lkSyncToken : undefined,
+        cursorDate: append ? lkNextCursor : undefined,
         targetUid: targetUid && targetUid !== 'all' ? targetUid : undefined,
         allFriendUids: knownFriendUids,
-        pages,
+        limit,
       });
       const incoming = res.moments || [];
       setLkFeed((prev) => {
@@ -509,7 +512,7 @@ export default function App() {
         saveCachedFeed(sess.localId, merged);
         return merged;
       });
-      setLkSyncToken(res.syncToken || '');
+      setLkNextCursor(res.nextCursor || '');
       setLkHasMore(Boolean(res.hasMore));
       return incoming;
     } catch (err) {
@@ -523,7 +526,7 @@ export default function App() {
   async function syncLocketAll(explicitSession = null) {
     const sess = explicitSession || (await ensureFreshLocketSession());
     if (!sess) return;
-    const list = await loadLocketFeed(sess, { append: false, targetUid: 'all', pages: 3 });
+    const list = await loadLocketFeed(sess, { append: false, targetUid: 'all', limit: 45 });
     const discovered = [...new Set(list.map((m) => m.user).filter(Boolean))];
     await loadLocketFriends(sess, discovered);
   }
@@ -535,17 +538,12 @@ export default function App() {
     setShowFriendsSheet(false);
     if (locketSession) {
       const friendUids = lkFriends.map((f) => f.uid);
-      if (uid === 'all') {
-        loadLocketFeed(null, { append: false, targetUid: 'all', pages: 3, friendUidsOverride: friendUids });
-      } else {
-        showToast('Đang tải sâu lịch sử ảnh cũ...');
-        await loadLocketFeed(null, {
-          append: false,
-          targetUid: uid,
-          pages: 4,
-          friendUidsOverride: friendUids,
-        });
-      }
+      await loadLocketFeed(null, {
+        append: false,
+        targetUid: uid,
+        limit: 45,
+        friendUidsOverride: friendUids,
+      });
     }
   }
 
@@ -853,20 +851,16 @@ export default function App() {
       await loadMoments();
       if (locketSynced) {
         setLastLocketError('');
-        await loadLocketFeed(null, { append: false, targetUid: 'all', pages: 2 });
+        await loadLocketFeed(null, { append: false, targetUid: 'all', limit: 30 });
         setFeedSource('locket');
         setSelectedFriendUid('all');
         setView('feed');
-        showToast(
-          draft.type === 'video' ? 'Đã đăng Video lên Locket gốc 👑' : 'Đã gửi lên Locket gốc 👑'
-        );
+        showToast('Đã gửi lên Locket');
       } else if (pwaSaved) {
         setView('feed');
-        showToast('Đã đăng lên PWA & Widget!');
+        showToast('Đã đăng');
       } else {
-        setLastLocketError(
-          'Tài khoản chưa liên kết Locket gốc (hoặc đang tắt Tự đẩy ảnh trong Cài đặt) và file vượt 9.5MB.'
-        );
+        setLastLocketError('Chưa bật đồng bộ Locket hoặc file vượt 9.5MB.');
       }
     } catch (err) {
       setLastLocketError(err.message || 'Lỗi không xác định khi xử lý media.');
@@ -981,14 +975,22 @@ export default function App() {
     return () => clearTimeout(t);
   }, [recapOpen, recapIndex, activeFeedItems.length]);
 
+  // Jump directly to clicked tile when switching from Grid -> Feed
+  useEffect(() => {
+    if (view !== 'feed' || !focusMomentId) return;
+    const raf = requestAnimationFrame(() => {
+      const el = document.querySelector(`[data-moment-id="${CSS.escape(focusMomentId)}"]`);
+      if (el) el.scrollIntoView({ behavior: 'instant', block: 'center' });
+      setFocusMomentId('');
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [view, focusMomentId]);
+
   // === LOADING / AUTH ===
   if (!authReady) {
     return (
       <div className="auth-wrap" style={{ alignItems: 'center', justifyContent: 'center' }}>
-        <div className="locket-logo-box">
-          <Heart size={42} fill="#141108" color="#141108" />
-        </div>
-        <div style={{ color: '#9898a6', fontWeight: 700 }}>Locket Gold...</div>
+        <img src="/icon.svg" alt="Locket" className="locket-brand-mark" />
       </div>
     );
   }
@@ -1001,23 +1003,18 @@ export default function App() {
         {loginScreen === 'welcome' && (
           <>
             <div className="locket-hero">
-              <div className="locket-logo-box">
-                <Heart size={44} fill="#141108" color="#141108" />
-              </div>
-              <h1 style={{ margin: '6px 0 0', fontSize: 36, fontWeight: 900, letterSpacing: '-1px' }}>
-                Locket <span className="gold-text">Gold</span>
+              <img src="/icon.svg" alt="Locket" className="locket-brand-mark" />
+              <h1 style={{ margin: '8px 0 0', fontSize: 34, fontWeight: 900, letterSpacing: '-1px' }}>
+                Locket
               </h1>
-              <p style={{ margin: 0, color: '#9898a6', fontSize: 15, maxWidth: 290, lineHeight: 1.5 }}>
-                Đăng nhập tài khoản Locket gốc — full tính năng Gold, 30+ bộ caption VIP, bộ lọc màu & lịch sử không giới hạn.
-              </p>
             </div>
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
               <button className="locket-btn-pill" onClick={() => setLoginScreen('locket_email')}>
-                Đăng nhập bằng Locket
-                <ArrowRight size={19} />
+                Đăng nhập
+                <ArrowRight size={18} />
               </button>
               <button className="locket-btn-ghost" onClick={() => setLoginScreen('local')}>
-                Dùng tài khoản nội bộ (không cần Locket)
+                Tài khoản khác
               </button>
             </div>
           </>
@@ -1037,11 +1034,11 @@ export default function App() {
               </button>
             </div>
             <div className="locket-step-body">
-              <h2 className="locket-step-title">Email Locket của bạn?</h2>
+              <h2 className="locket-step-title">Email</h2>
               <input
                 className="locket-input"
                 type="email"
-                placeholder="Địa chỉ email"
+                placeholder="Email Locket"
                 value={lkEmail}
                 onChange={(e) => setLkEmail(e.target.value)}
                 autoFocus
@@ -1053,12 +1050,12 @@ export default function App() {
                 style={{ fontSize: 13, padding: 6 }}
                 onClick={() => setLoginScreen('locket_token')}
               >
-                Acc dùng SĐT / Apple? Đăng nhập bằng Token
+                Dùng Token
               </button>
             </div>
             <button className="locket-btn-pill" disabled={!lkEmail.trim()}>
               Tiếp tục
-              <ArrowRight size={19} />
+              <ArrowRight size={18} />
             </button>
           </form>
         )}
@@ -1075,14 +1072,14 @@ export default function App() {
             </div>
             <div className="locket-step-body">
               <div style={{ textAlign: 'center' }}>
-                <h2 className="locket-step-title">Nhập mật khẩu</h2>
-                <div style={{ color: '#9898a6', fontSize: 13, marginTop: 6 }}>{lkEmail}</div>
+                <h2 className="locket-step-title">Mật khẩu</h2>
+                <div style={{ color: '#8e8e9c', fontSize: 13, marginTop: 4 }}>{lkEmail}</div>
               </div>
               <div style={{ position: 'relative' }}>
                 <input
                   className="locket-input"
                   type={showPass ? 'text' : 'password'}
-                  placeholder="Mật khẩu Locket"
+                  placeholder="Mật khẩu"
                   value={lkPassword}
                   onChange={(e) => setLkPassword(e.target.value)}
                   style={{ paddingRight: 48 }}
@@ -1111,14 +1108,14 @@ export default function App() {
                 <input
                   className="locket-input"
                   style={{ fontSize: 13, padding: '12px 14px' }}
-                  placeholder="LOCKET_FIREBASE_API_KEY (tùy chọn)"
+                  placeholder="Firebase API Key"
                   value={lkApiKey}
                   onChange={(e) => setLkApiKey(e.target.value)}
                 />
               )}
             </div>
             <button className="locket-btn-pill" disabled={authLoading || !lkPassword}>
-              {authLoading ? 'Đang đăng nhập...' : 'Đăng nhập'}
+              {authLoading ? 'Đang vào...' : 'Đăng nhập'}
             </button>
           </form>
         )}
@@ -1252,8 +1249,10 @@ export default function App() {
   const headerFriendsLabel = selectedFriendObj
     ? selectedFriendObj.displayName
     : locketSession
-      ? `${lkFriends.length} Bạn bè`
-      : 'Locket Gold';
+      ? lkFriends.length > 0
+        ? `${lkFriends.length} bạn bè`
+        : 'Bạn bè'
+      : 'Locket';
   const filteredFriendsForSheet = lkFriends.filter((f) =>
     `${f.displayName} ${f.username}`.toLowerCase().includes(friendSearch.trim().toLowerCase())
   );
@@ -1278,12 +1277,12 @@ export default function App() {
         onChange={handlePickGallery}
       />
 
-      {/* === EXACT LOCKET GOLD TOP HEADER === */}
+      {/* === MINIMAL LOCKET TOP HEADER === */}
       <header className="locket-header">
         <button
           className="profile-ring-btn"
           onClick={() => setShowProfileSheet(true)}
-          title="Locket Gold & Cài đặt"
+          aria-label="Hồ sơ"
         >
           <div className="profile-ring-inner">
             {lkSelf?.profilePictureUrl ? (
@@ -1292,24 +1291,28 @@ export default function App() {
               me.avatarEmoji
             )}
           </div>
-          <span className="crown-mini">
-            <Crown size={10} />
-          </span>
         </button>
 
         <button
           className="friends-header-pill"
           onClick={() => setShowFriendsSheet(true)}
         >
-          <Users size={16} color={activeTheme.accentLight} />
+          <Users size={15} color={activeTheme.accentLight} />
           <span>{headerFriendsLabel}</span>
-          <ChevronDown size={15} color="#9898a6" />
+          <ChevronDown size={14} color="#8e8e9c" />
         </button>
 
         <button
           className="icon-btn"
-          onClick={() => setView((v) => (v === 'camera' ? 'grid' : 'camera'))}
-          title={view === 'camera' ? 'Lưới lịch sử' : 'Mở Camera'}
+          onClick={() => {
+            if (view === 'camera') {
+              setView('grid');
+              if (locketSession && lkFeed.length === 0) syncLocketAll();
+            } else {
+              setView('camera');
+            }
+          }}
+          aria-label={view === 'camera' ? 'Lịch sử' : 'Camera'}
         >
           {view === 'camera' ? <Grid3X3 size={19} /> : <Camera size={19} />}
         </button>
@@ -1353,10 +1356,26 @@ export default function App() {
         )}
 
         {/* ============================================================ */}
-        {/* VIEW 1: CAMERA & GOLD STUDIO (EXACT LOCKET HOME EXPERIENCE)  */}
+        {/* VIEW 1: CAMERA & MINIMAL STUDIO                              */}
         {/* ============================================================ */}
         {view === 'camera' && (
-          <div className="view-animate" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+          <div
+            className="view-animate"
+            style={{ display: 'flex', flexDirection: 'column', gap: 14, flex: 1 }}
+            onTouchStart={(e) => {
+              if (!draft && e.touches.length === 1) swipeStartYRef.current = e.touches[0].clientY;
+            }}
+            onTouchEnd={(e) => {
+              if (!draft && swipeStartYRef.current != null && e.changedTouches.length === 1) {
+                const dy = swipeStartYRef.current - e.changedTouches[0].clientY;
+                if (dy > 64) {
+                  setView('feed');
+                  if (locketSession && lkFeed.length === 0) syncLocketAll();
+                }
+              }
+              swipeStartYRef.current = null;
+            }}
+          >
             <div className="squircle-outer">
               <div
                 ref={frameBoxRef}
@@ -1483,40 +1502,6 @@ export default function App() {
                     <span>{resolvedOverlay.text}</span>
                   </div>
                 )}
-
-                {draft && (
-                  <>
-                    <div
-                      style={{
-                        position: 'absolute',
-                        top: 14,
-                        left: 16,
-                        padding: '5px 11px',
-                        borderRadius: 999,
-                        background: 'rgba(0,0,0,0.58)',
-                        fontSize: 11,
-                        fontWeight: 800,
-                        color: activeTheme.accentLight,
-                        display: 'inline-flex',
-                        alignItems: 'center',
-                        gap: 5,
-                        backdropFilter: 'blur(8px)',
-                        zIndex: 6,
-                      }}
-                    >
-                      <Crown size={12} />
-                      {draft.type === 'video'
-                        ? `Video${videoDuration > 0 ? ` · ${(trimEnd - trimStart).toFixed(1)}s` : ''}`
-                        : fitMode === 'fit'
-                          ? 'Khung Fit'
-                          : 'Khung 1:1'}
-                    </div>
-                    <div className="drag-hint-pill" style={{ zIndex: 6 }}>
-                      <Move size={11} style={{ verticalAlign: -1, marginRight: 4 }} />
-                      Kéo để căn
-                    </div>
-                  </>
-                )}
               </div>
             </div>
 
@@ -1526,12 +1511,12 @@ export default function App() {
                   <button
                     className="action-circle"
                     onClick={() => fileInputRef.current?.click()}
-                    title="Chọn ảnh / video từ thư viện"
+                    aria-label="Thư viện"
                   >
-                    <ImagePlus size={24} />
+                    <ImagePlus size={23} />
                   </button>
 
-                  <button className="shutter-btn" onClick={handleCapturePhoto} title="Chụp ảnh">
+                  <button className="shutter-btn" onClick={handleCapturePhoto} aria-label="Chụp">
                     <div className="shutter-ring-gap">
                       <div className="shutter-inner" />
                     </div>
@@ -1540,13 +1525,13 @@ export default function App() {
                   <button
                     className="action-circle"
                     onClick={() => setFacingMode((m) => (m === 'user' ? 'environment' : 'user'))}
-                    title="Đổi camera"
+                    aria-label="Đổi camera"
                   >
-                    <SwitchCamera size={24} />
+                    <SwitchCamera size={23} />
                   </button>
                 </div>
 
-                {/* Bottom History Pull Trigger (Exact Locket) */}
+                {/* Minimal Bottom History Pull */}
                 <button
                   className="history-pull-btn"
                   onClick={() => {
@@ -1558,16 +1543,16 @@ export default function App() {
                     {latestThumb ? (
                       <img src={latestThumb} alt="" className="history-mini-thumb" />
                     ) : (
-                      <Heart size={18} color={activeTheme.accent} />
+                      <Heart size={16} color={activeTheme.accent} />
                     )}
-                    <span>Lịch sử ({activeFeedItems.length})</span>
+                    <span>Lịch sử</span>
                   </div>
-                  <ChevronDown size={18} color="#9898a6" />
+                  <ChevronDown size={16} color="#6e6e7a" />
                 </button>
               </>
             ) : (
               <>
-                {/* === LOCKET GOLD+ NATIVE OVERLAY, CROP & VIDEO TRIM DECK === */}
+                {/* === MINIMAL STUDIO DECK === */}
                 <div className="studio-deck">
                   <div className="mode-tabs">
                     <button
@@ -1575,14 +1560,14 @@ export default function App() {
                       className={`mode-tab ${studioTab === 'caption' ? 'active' : ''}`}
                       onClick={() => setStudioTab('caption')}
                     >
-                      Aa Caption VIP
+                      Aa
                     </button>
                     <button
                       type="button"
                       className={`mode-tab ${studioTab === 'frame' ? 'active' : ''}`}
                       onClick={() => setStudioTab('frame')}
                     >
-                      {draft.type === 'video' ? '✂️ Cắt & Khung' : '🖼️ Căn khung & Lọc'}
+                      {draft.type === 'video' ? 'Cắt' : 'Khung'}
                     </button>
                     <button
                       type="button"
@@ -1592,7 +1577,7 @@ export default function App() {
                         setSelectedPresetKey('standard_custom_color');
                       }}
                     >
-                      🌈 Phối màu
+                      Màu
                     </button>
                   </div>
 
@@ -1600,7 +1585,7 @@ export default function App() {
                     <>
                       <input
                         className="input"
-                        placeholder="Thêm lời nhắn (hiển thị nguyên bản trên Locket)..."
+                        placeholder="Thêm tin nhắn..."
                         value={caption}
                         onChange={(e) => setCaption(e.target.value)}
                         maxLength={120}
@@ -1641,13 +1626,12 @@ export default function App() {
 
                   {studioTab === 'frame' && (
                     <>
-                      {/* Video Trimmer (Only for Videos) */}
                       {draft.type === 'video' && videoDuration > 0.5 && (
                         <div className="trimmer-box">
                           <div className="row-between">
-                            <span className="section-label" style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                            <span style={{ fontSize: 12, color: '#9898a6', fontWeight: 700, display: 'inline-flex', alignItems: 'center', gap: 5 }}>
                               <Scissors size={12} color={activeTheme.accent} />
-                              Cắt đoạn video ({formatTimeSec(trimStart)} – {formatTimeSec(trimEnd)})
+                              {formatTimeSec(trimStart)} – {formatTimeSec(trimEnd)}
                             </span>
                             <span style={{ fontSize: 12, fontWeight: 800, color: activeTheme.accentLight }}>
                               {(trimEnd - trimStart).toFixed(1)}s
@@ -1669,44 +1653,34 @@ export default function App() {
                           </div>
 
                           <div className="row" style={{ gap: 10 }}>
-                            <div style={{ flex: 1 }}>
-                              <div style={{ fontSize: 11, color: '#9898a6', marginBottom: 2 }}>
-                                Bắt đầu: {formatTimeSec(trimStart)}
-                              </div>
-                              <input
-                                type="range"
-                                min="0"
-                                max={Math.max(0, videoDuration - 0.5)}
-                                step="0.1"
-                                value={trimStart}
-                                onChange={(e) => {
-                                  const v = Number(e.target.value);
-                                  const nextStart = Math.min(v, trimEnd - 0.5);
-                                  setTrimStart(Math.max(0, nextStart));
-                                  seekDraftVideo(Math.max(0, nextStart));
-                                }}
-                                style={{ width: '100%', accentColor: activeTheme.accent }}
-                              />
-                            </div>
-                            <div style={{ flex: 1 }}>
-                              <div style={{ fontSize: 11, color: '#9898a6', marginBottom: 2 }}>
-                                Kết thúc: {formatTimeSec(trimEnd)}
-                              </div>
-                              <input
-                                type="range"
-                                min="0.5"
-                                max={videoDuration}
-                                step="0.1"
-                                value={trimEnd}
-                                onChange={(e) => {
-                                  const v = Number(e.target.value);
-                                  const nextEnd = Math.max(v, trimStart + 0.5);
-                                  setTrimEnd(Math.min(videoDuration, nextEnd));
-                                  seekDraftVideo(Math.max(trimStart, nextEnd - 0.8));
-                                }}
-                                style={{ width: '100%', accentColor: activeTheme.accent }}
-                              />
-                            </div>
+                            <input
+                              type="range"
+                              min="0"
+                              max={Math.max(0, videoDuration - 0.5)}
+                              step="0.1"
+                              value={trimStart}
+                              onChange={(e) => {
+                                const v = Number(e.target.value);
+                                const nextStart = Math.min(v, trimEnd - 0.5);
+                                setTrimStart(Math.max(0, nextStart));
+                                seekDraftVideo(Math.max(0, nextStart));
+                              }}
+                              style={{ flex: 1, accentColor: activeTheme.accent }}
+                            />
+                            <input
+                              type="range"
+                              min="0.5"
+                              max={videoDuration}
+                              step="0.1"
+                              value={trimEnd}
+                              onChange={(e) => {
+                                const v = Number(e.target.value);
+                                const nextEnd = Math.max(v, trimStart + 0.5);
+                                setTrimEnd(Math.min(videoDuration, nextEnd));
+                                seekDraftVideo(Math.max(trimStart, nextEnd - 0.8));
+                              }}
+                              style={{ flex: 1, accentColor: activeTheme.accent }}
+                            />
                           </div>
 
                           <div className="chip-row">
@@ -1719,7 +1693,7 @@ export default function App() {
                                 seekDraftVideo(0);
                               }}
                             >
-                              Toàn bộ ({videoDuration.toFixed(0)}s)
+                              Full
                             </button>
                             {[5, 10, 15].map(
                               (sec) =>
@@ -1734,7 +1708,7 @@ export default function App() {
                                       seekDraftVideo(trimStart);
                                     }}
                                   >
-                                    Đoạn {sec}s
+                                    {sec}s
                                   </button>
                                 )
                             )}
@@ -1742,7 +1716,6 @@ export default function App() {
                         </div>
                       )}
 
-                      {/* Fit / Fill 1:1 Framing Controls (Works for BOTH Image & Video!) */}
                       <div className="row-between">
                         <div className="row" style={{ gap: 6 }}>
                           <button
@@ -1750,7 +1723,7 @@ export default function App() {
                             className={`chip ${fitMode === 'fill' ? 'active' : ''}`}
                             onClick={() => setFitMode('fill')}
                           >
-                            <Maximize2 size={13} /> Fill 1:1 (Kéo cắt)
+                            <Maximize2 size={13} /> Fill
                           </button>
                           <button
                             type="button"
@@ -1762,27 +1735,30 @@ export default function App() {
                               setZoom(1);
                             }}
                           >
-                            <Minimize2 size={13} /> Fit (Giữ đủ ảnh + nền mờ)
+                            <Minimize2 size={13} /> Fit
                           </button>
+                          {draft.type === 'image' && (
+                            <button
+                              type="button"
+                              className={`chip ${bakeOverlays ? 'active' : ''}`}
+                              onClick={() => setBakeOverlays((v) => !v)}
+                            >
+                              In chữ
+                            </button>
+                          )}
                         </div>
                         <button
                           type="button"
                           className="btn-secondary"
                           style={{ padding: '6px 9px' }}
                           onClick={resetFraming}
-                          title="Đặt lại vị trí khung"
+                          aria-label="Đặt lại"
                         >
                           <RotateCcw size={13} />
                         </button>
                       </div>
 
-                      <div>
-                        <div className="row-between" style={{ marginBottom: 4 }}>
-                          <span className="section-label">Thu phóng kích cỡ (kéo trực tiếp trên khung)</span>
-                          <span style={{ fontSize: 12, color: activeTheme.accentLight, fontWeight: 800 }}>
-                            {zoom.toFixed(1)}x
-                          </span>
-                        </div>
+                      <div className="row" style={{ gap: 10 }}>
                         <input
                           type="range"
                           min="1"
@@ -1790,34 +1766,26 @@ export default function App() {
                           step="0.05"
                           value={zoom}
                           onChange={(e) => setZoom(Number(e.target.value))}
-                          style={{ width: '100%', accentColor: activeTheme.accent }}
+                          style={{ flex: 1, accentColor: activeTheme.accent }}
                         />
+                        <span style={{ fontSize: 12, color: activeTheme.accentLight, fontWeight: 800, minWidth: 34, textAlign: 'right' }}>
+                          {zoom.toFixed(1)}x
+                        </span>
                       </div>
 
                       {draft.type === 'image' && (
-                        <>
-                          <div className="chip-row">
-                            {PRO_FILTERS.map((f) => (
-                              <button
-                                key={f.id}
-                                type="button"
-                                className={`chip ${filterId === f.id ? 'active' : ''}`}
-                                onClick={() => setFilterId(f.id)}
-                              >
-                                {f.label}
-                              </button>
-                            ))}
-                          </div>
-                          <label className="row" style={{ fontSize: 12.5, color: '#c4c4d0', cursor: 'pointer' }}>
-                            <input
-                              type="checkbox"
-                              checked={bakeOverlays}
-                              onChange={(e) => setBakeOverlays(e.target.checked)}
-                              style={{ accentColor: activeTheme.accent }}
-                            />
-                            In đè caption vào ảnh (mặc định Locket hiện pill gốc sắc nét hơn)
-                          </label>
-                        </>
+                        <div className="chip-row">
+                          {PRO_FILTERS.map((f) => (
+                            <button
+                              key={f.id}
+                              type="button"
+                              className={`chip ${filterId === f.id ? 'active' : ''}`}
+                              onClick={() => setFilterId(f.id)}
+                            >
+                              {f.label}
+                            </button>
+                          ))}
+                        </div>
                       )}
                     </>
                   )}
@@ -1826,57 +1794,50 @@ export default function App() {
                     <>
                       <input
                         className="input"
-                        placeholder="Nội dung caption tùy chỉnh..."
+                        placeholder="Thêm tin nhắn..."
                         value={caption}
                         onChange={(e) => setCaption(e.target.value)}
                         maxLength={120}
                       />
                       <div className="row-between">
-                        <label className="row" style={{ fontSize: 12, fontWeight: 700 }}>
-                          <span>Màu 1</span>
+                        <div className="row" style={{ gap: 8 }}>
                           <input
                             type="color"
                             value={customColor1}
                             onChange={(e) => setCustomColor1(e.target.value)}
-                            style={{ width: 32, height: 28, border: 'none', background: 'transparent' }}
+                            className="color-dot-input"
+                            aria-label="Màu 1"
                           />
-                        </label>
-                        <label className="row" style={{ fontSize: 12, fontWeight: 700 }}>
-                          <span>Màu 2</span>
                           <input
                             type="color"
                             value={customColor2}
                             onChange={(e) => setCustomColor2(e.target.value)}
-                            style={{ width: 32, height: 28, border: 'none', background: 'transparent' }}
+                            className="color-dot-input"
+                            aria-label="Màu 2"
                           />
-                        </label>
-                        <label className="row" style={{ fontSize: 12, fontWeight: 700 }}>
-                          <span>Chữ</span>
                           <input
                             type="color"
                             value={customTextColor}
                             onChange={(e) => setCustomTextColor(e.target.value)}
-                            style={{ width: 32, height: 28, border: 'none', background: 'transparent' }}
+                            className="color-dot-input"
+                            aria-label="Màu chữ"
                           />
-                        </label>
-                        <input
-                          className="input"
-                          style={{ width: 52, textAlign: 'center', padding: '6px 4px' }}
-                          value={customIcon}
-                          onChange={(e) => setCustomIcon(e.target.value.slice(0, 4))}
-                          placeholder="✨"
-                          title="Emoji icon"
-                        />
+                          <input
+                            className="input"
+                            style={{ width: 44, textAlign: 'center', padding: '6px 4px' }}
+                            value={customIcon}
+                            onChange={(e) => setCustomIcon(e.target.value.slice(0, 4))}
+                            placeholder="✨"
+                          />
+                        </div>
+                        <button
+                          type="button"
+                          className={`chip ${isPrivatePost ? 'active' : ''}`}
+                          onClick={() => setIsPrivatePost((v) => !v)}
+                        >
+                          <Lock size={12} /> Riêng tư
+                        </button>
                       </div>
-                      <label className="row" style={{ fontSize: 12.5, color: '#ffe066', cursor: 'pointer' }}>
-                        <input
-                          type="checkbox"
-                          checked={isPrivatePost}
-                          onChange={(e) => setIsPrivatePost(e.target.checked)}
-                          style={{ accentColor: activeTheme.accent }}
-                        />
-                        <Lock size={13} /> Đăng riêng tư (chỉ mình tôi thấy trên Locket)
-                      </label>
                     </>
                   )}
                 </div>
@@ -1966,56 +1927,47 @@ export default function App() {
         )}
 
         {/* ============================================================ */}
-        {/* VIEW 2: EXACT LOCKET VERTICAL FEED                           */}
+        {/* VIEW 2: MINIMAL LOCKET VERTICAL FEED                         */}
         {/* ============================================================ */}
         {view === 'feed' && (
           <div className="view-animate" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-            <div className="row-between">
-              <div className="chip-row" style={{ flex: 1 }}>
-                {locketSession && (
-                  <button
-                    className={`chip ${feedSource === 'locket' ? 'active' : ''}`}
-                    onClick={() => setFeedSource('locket')}
-                  >
-                    💛 Locket ({lkFeed.length})
-                  </button>
-                )}
+            {(selectedFriendUid !== 'all' || (!locketSession && moments.length > 0)) && (
+              <div className="row-between">
+                <div className="chip-row" style={{ flex: 1 }}>
+                  {selectedFriendUid !== 'all' && (
+                    <button className="chip active" onClick={() => setSelectedFriendUid('all')}>
+                      {selectedFriendObj?.displayName} ✕
+                    </button>
+                  )}
+                </div>
                 <button
-                  className={`chip ${feedSource === 'pwa' ? 'active' : ''}`}
-                  onClick={() => setFeedSource('pwa')}
+                  className="icon-btn"
+                  style={{ width: 34, height: 34 }}
+                  onClick={() => (feedSource === 'locket' ? syncLocketAll() : loadMoments())}
+                  aria-label="Tải lại"
                 >
-                  ☁️ Kho PWA ({moments.length})
+                  <RefreshCw size={14} />
                 </button>
-                {selectedFriendUid !== 'all' && (
-                  <button className="chip active" onClick={() => setSelectedFriendUid('all')}>
-                    {selectedFriendObj?.displayName} ✕
-                  </button>
-                )}
               </div>
-              <button
-                className="icon-btn"
-                style={{ width: 36, height: 36 }}
-                onClick={() => (feedSource === 'locket' ? syncLocketAll() : loadMoments())}
-                title="Tải lại"
-              >
-                <RefreshCw size={15} />
-              </button>
-            </div>
+            )}
 
             {lkFeedLoading && activeFeedItems.length === 0 ? (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
                 <div className="skeleton-card" />
-                <div style={{ textAlign: 'center', color: '#9898a6', fontSize: 13, fontWeight: 700 }}>
-                  Đang tải ảnh & lịch sử cũ từ Locket gốc...
-                </div>
               </div>
             ) : activeFeedItems.length === 0 ? (
-              <div className="panel" style={{ textAlign: 'center', padding: 28 }}>
-                <div style={{ fontSize: 34, marginBottom: 8 }}>💛</div>
-                <div style={{ fontWeight: 800, marginBottom: 10 }}>Chưa có khoảnh khắc nào</div>
-                <button className="btn-gold" onClick={() => setView('camera')}>
-                  <Camera size={17} /> Chụp hoặc tải ảnh lên
-                </button>
+              <div className="panel" style={{ textAlign: 'center', padding: 28, gap: 14 }}>
+                <div style={{ color: '#8e8e9c', fontWeight: 700, fontSize: 14 }}>Chưa có ảnh</div>
+                <div className="row" style={{ justifyContent: 'center', gap: 10 }}>
+                  {locketSession && (
+                    <button className="btn-secondary" onClick={() => syncLocketAll()}>
+                      <RefreshCw size={14} /> Tải lại
+                    </button>
+                  )}
+                  <button className="btn-gold" style={{ width: 'auto', padding: '10px 18px' }} onClick={() => setView('camera')}>
+                    <Camera size={16} /> Chụp
+                  </button>
+                </div>
               </div>
             ) : (
               <div className="feed-list">
@@ -2027,8 +1979,8 @@ export default function App() {
                   const itemBursts = bursts[m.id] || [];
 
                   return (
-                    <article key={m.id} className="moment-card">
-                      <div className="squircle-outer" style={{ padding: 2.5 }}>
+                    <article key={m.id} data-moment-id={m.id} className="moment-card">
+                      <div className="squircle-outer" style={{ padding: 2 }}>
                         <div className="squircle-frame">
                           {vidSrc ? (
                             <video
@@ -2049,7 +2001,6 @@ export default function App() {
                             </div>
                           )}
 
-                          {/* Floating Reaction Burst */}
                           {itemBursts.length > 0 && (
                             <div className="burst-layer">
                               {itemBursts.map((b) => (
@@ -2066,7 +2017,6 @@ export default function App() {
                         </div>
                       </div>
 
-                      {/* Exact Locket Centered Author Row Below Photo */}
                       <div className="moment-author-center">
                         <span className="avatar-circle">
                           {m.authorAvatarUrl ? (
@@ -2075,13 +2025,12 @@ export default function App() {
                             m.authorAvatar || '💛'
                           )}
                         </span>
-                        <span style={{ fontWeight: 800, fontSize: 15 }}>{m.authorName}</span>
-                        <span style={{ color: '#8e8e9c', fontSize: 13, fontWeight: 600 }}>
+                        <span style={{ fontWeight: 700, fontSize: 14.5 }}>{m.authorName}</span>
+                        <span style={{ color: '#7a7a88', fontSize: 13, fontWeight: 600 }}>
                           {formatRelativeTime(m.createdAt)}
                         </span>
                       </div>
 
-                      {/* Locket Reaction + Download + Delete Pill */}
                       <div className="react-bar">
                         <div className="row" style={{ gap: 2 }}>
                           {QUICK_REACTIONS.map((em) => (
@@ -2100,19 +2049,19 @@ export default function App() {
                             target="_blank"
                             rel="noreferrer"
                             className="icon-btn"
-                            style={{ width: 34, height: 34 }}
-                            title="Tải ảnh/video gốc"
+                            style={{ width: 32, height: 32 }}
+                            aria-label="Tải về"
                           >
-                            <Download size={15} />
+                            <Download size={14} />
                           </a>
                           {m.isOwner && (
                             <button
                               className="icon-btn"
-                              style={{ width: 34, height: 34 }}
+                              style={{ width: 32, height: 32 }}
                               onClick={() => handleDeleteMoment(m.id, isLk)}
-                              title="Xóa"
+                              aria-label="Xóa"
                             >
-                              <Trash2 size={15} color="#ff4d4f" />
+                              <Trash2 size={14} color="#ff5c5c" />
                             </button>
                           )}
                         </div>
@@ -2130,29 +2079,28 @@ export default function App() {
                       loadLocketFeed(null, {
                         append: true,
                         targetUid: selectedFriendUid,
-                        pages: 3,
+                        limit: 45,
                       })
                     }
                   >
-                    {lkFeedLoading ? 'Đang tải sâu lịch sử cũ...' : 'Tải thêm ảnh cũ hơn nữa từ Locket gốc'}
+                    {lkFeedLoading ? 'Đang tải...' : 'Tải thêm'}
                   </button>
                 )}
               </div>
             )}
 
-            {/* Floating Feed Bottom Dock (Exact Locket Feed Controls) */}
             <div className="feed-dock">
               <button
                 className="icon-btn"
                 onClick={() => setView('grid')}
-                title="Lưới lịch sử"
+                aria-label="Lưới"
               >
                 <Grid3X3 size={19} />
               </button>
               <button
                 className="mini-shutter"
                 onClick={() => setView('camera')}
-                title="Quay lại Camera"
+                aria-label="Camera"
               >
                 <div className="mini-shutter-core" />
               </button>
@@ -2162,11 +2110,9 @@ export default function App() {
                   if (activeFeedItems.length > 0) {
                     setRecapIndex(0);
                     setRecapOpen(true);
-                  } else {
-                    showToast('Chưa có ảnh để phát Recap');
                   }
                 }}
-                title="Phát Locket Gold Recap"
+                aria-label="Recap"
               >
                 <Play size={18} color={activeTheme.accentLight} />
               </button>
@@ -2175,106 +2121,100 @@ export default function App() {
         )}
 
         {/* ============================================================ */}
-        {/* VIEW 3: LOCKET GOLD UNLIMITED HISTORY GRID & RECAP           */}
+        {/* VIEW 3: MINIMAL HISTORY GRID                                 */}
         {/* ============================================================ */}
         {view === 'grid' && (
-          <div className="view-animate" style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+          <div className="view-animate" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
             <div className="row-between">
-              <div>
-                <div style={{ fontWeight: 900, fontSize: 18 }}>
-                  Lịch sử <span className="gold-text">Gold</span>
-                </div>
-                <div style={{ fontSize: 12, color: '#9898a6' }}>
-                  {activeFeedItems.length} khoảnh khắc
-                  {selectedFriendObj ? ` · ${selectedFriendObj.displayName}` : ''}
-                </div>
-              </div>
+              <span style={{ fontSize: 13, color: '#8e8e9c', fontWeight: 700 }}>
+                {activeFeedItems.length} ảnh{selectedFriendObj ? ` · ${selectedFriendObj.displayName}` : ''}
+              </span>
               <div className="row" style={{ gap: 8 }}>
+                {locketSession && moments.length > 0 && (
+                  <button
+                    className="chip"
+                    style={{ padding: '5px 10px', fontSize: 11.5 }}
+                    onClick={() => setFeedSource((s) => (s === 'locket' ? 'pwa' : 'locket'))}
+                  >
+                    {feedSource === 'locket' ? 'Locket' : 'Kho PWA'}
+                  </button>
+                )}
                 <button
-                  className="btn-gold"
-                  style={{ width: 'auto', padding: '9px 14px', fontSize: 12.5 }}
+                  className="icon-btn"
+                  style={{ width: 34, height: 34 }}
                   onClick={() => {
                     if (activeFeedItems.length > 0) {
                       setRecapIndex(0);
                       setRecapOpen(true);
                     }
                   }}
+                  aria-label="Recap"
                 >
-                  <Film size={15} /> Recap
-                </button>
-                <button
-                  className="icon-btn"
-                  style={{ width: 38, height: 38 }}
-                  onClick={() => setView('feed')}
-                  title="Xem dạng Stream"
-                >
-                  <Layers size={17} />
+                  <Film size={15} color={activeTheme.accentLight} />
                 </button>
               </div>
             </div>
 
-            <div className="history-grid" style={{ paddingBottom: 92 }}>
-              {activeFeedItems.map((m) => {
-                const isLk = feedSource === 'locket' && Boolean(locketSession);
-                const thumb = isLk ? m.thumbnailUrl : m.mediaUrl;
-                return (
-                  <div
-                    key={m.id}
-                    className="grid-tile"
-                    onClick={() => setView('feed')}
-                  >
-                    <img src={thumb} alt={m.caption || 'Locket'} loading="lazy" />
-                    {(m.videoUrl || m.mediaType === 'video') && (
-                      <div
-                        style={{
-                          position: 'absolute',
-                          top: 8,
-                          right: 8,
-                          width: 22,
-                          height: 22,
-                          borderRadius: 999,
-                          background: 'rgba(0,0,0,0.65)',
-                          display: 'flex',
-                          alignItems: 'center',
-                          justifyContent: 'center',
-                        }}
-                      >
-                        <Play size={11} fill="#fff" color="#fff" />
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
+            {lkFeedLoading && activeFeedItems.length === 0 ? (
+              <div className="history-grid">
+                {Array.from({ length: 9 }).map((_, idx) => (
+                  <div key={idx} className="grid-tile skeleton-tile" />
+                ))}
+              </div>
+            ) : (
+              <div className="history-grid" style={{ paddingBottom: lkHasMore ? 12 : 92 }}>
+                {activeFeedItems.map((m) => {
+                  const isLk = feedSource === 'locket' && Boolean(locketSession);
+                  const thumb = isLk ? m.thumbnailUrl : m.mediaUrl;
+                  return (
+                    <div
+                      key={m.id}
+                      className="grid-tile"
+                      onClick={() => {
+                        setFocusMomentId(m.id);
+                        setView('feed');
+                      }}
+                    >
+                      <img src={thumb} alt="" loading="lazy" />
+                      {(m.videoUrl || m.mediaType === 'video') && (
+                        <div className="grid-play-badge">
+                          <Play size={10} fill="#fff" color="#fff" />
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
 
             {feedSource === 'locket' && lkHasMore && (
               <button
                 className="btn-secondary"
-                style={{ width: '100%', marginBottom: 86 }}
+                style={{ width: '100%', marginBottom: 92 }}
                 disabled={lkFeedLoading}
                 onClick={() =>
                   loadLocketFeed(null, {
                     append: true,
                     targetUid: selectedFriendUid,
-                    pages: 3,
+                    limit: 45,
                   })
                 }
               >
-                {lkFeedLoading ? 'Đang tải sâu lịch sử cũ...' : 'Tải thêm ảnh cũ hơn nữa'}
+                {lkFeedLoading ? 'Đang tải...' : 'Tải thêm'}
               </button>
             )}
 
             <div className="feed-dock">
-              <button className="icon-btn" onClick={() => setView('feed')} title="Xem Stream">
+              <button className="icon-btn" onClick={() => setView('feed')} aria-label="Stream">
                 <Layers size={19} />
               </button>
-              <button className="mini-shutter" onClick={() => setView('camera')} title="Camera">
+              <button className="mini-shutter" onClick={() => setView('camera')} aria-label="Camera">
                 <div className="mini-shutter-core" />
               </button>
               <button
                 className="icon-btn"
                 onClick={() => syncLocketAll()}
-                title="Đồng bộ mới nhất"
+                aria-label="Đồng bộ"
               >
                 <RefreshCw size={18} />
               </button>
@@ -2354,35 +2294,37 @@ export default function App() {
       })()}
 
       {/* ============================================================ */}
-      {/* BOTTOM SHEET: FRIENDS LIST FROM LOCKET GỐC                   */}
+      {/* BOTTOM SHEET: FRIENDS                                        */}
       {/* ============================================================ */}
       {showFriendsSheet && (
         <div className="sheet-backdrop" onClick={() => setShowFriendsSheet(false)}>
           <div className="sheet-card" onClick={(e) => e.stopPropagation()}>
             <div className="sheet-handle" />
             <div className="row-between">
-              <div style={{ fontWeight: 900, fontSize: 18 }}>
-                Bạn bè Locket ({lkFriends.length})
+              <div style={{ fontWeight: 800, fontSize: 17 }}>
+                Bạn bè ({lkFriends.length})
               </div>
               <button
-                className="btn-secondary"
+                className="icon-btn"
+                style={{ width: 34, height: 34 }}
                 disabled={lkFriendsLoading}
                 onClick={() => syncLocketAll()}
+                aria-label="Đồng bộ"
               >
-                <RefreshCw size={14} /> Đồng bộ
+                <RefreshCw size={14} />
               </button>
             </div>
 
             <div style={{ position: 'relative' }}>
               <Search
-                size={16}
-                color="#9898a6"
+                size={15}
+                color="#8e8e9c"
                 style={{ position: 'absolute', left: 14, top: '50%', transform: 'translateY(-50%)' }}
               />
               <input
                 className="input"
-                style={{ paddingLeft: 40 }}
-                placeholder="Tìm bạn bè..."
+                style={{ paddingLeft: 38 }}
+                placeholder="Tìm..."
                 value={friendSearch}
                 onChange={(e) => setFriendSearch(e.target.value)}
               />
@@ -2394,9 +2336,9 @@ export default function App() {
             >
               <div className="row">
                 <span className="avatar-circle">👥</span>
-                <div style={{ fontWeight: 800 }}>Tất cả bạn bè</div>
+                <div style={{ fontWeight: 700, fontSize: 14 }}>Tất cả</div>
               </div>
-              {selectedFriendUid === 'all' && <Check size={18} color={activeTheme.accent} />}
+              {selectedFriendUid === 'all' && <Check size={17} color={activeTheme.accent} />}
             </div>
 
             {locketSession && (
@@ -2408,13 +2350,10 @@ export default function App() {
                   <span className="avatar-circle">
                     {lkSelf?.profilePictureUrl ? <img src={lkSelf.profilePictureUrl} alt="" /> : '👑'}
                   </span>
-                  <div>
-                    <div style={{ fontWeight: 800 }}>Ảnh của tôi</div>
-                    <div style={{ fontSize: 11.5, color: '#9898a6' }}>Kéo cả lịch sử ảnh cũ trước đây</div>
-                  </div>
+                  <div style={{ fontWeight: 700, fontSize: 14 }}>Của tôi</div>
                 </div>
                 {selectedFriendUid === locketSession.localId && (
-                  <Check size={18} color={activeTheme.accent} />
+                  <Check size={17} color={activeTheme.accent} />
                 )}
               </div>
             )}
@@ -2431,16 +2370,14 @@ export default function App() {
                       {f.profilePictureUrl ? <img src={f.profilePictureUrl} alt="" /> : '✨'}
                     </span>
                     <div>
-                      <div style={{ fontWeight: 800, fontSize: 14 }}>{f.displayName}</div>
+                      <div style={{ fontWeight: 700, fontSize: 14 }}>{f.displayName}</div>
                       {f.username && (
-                        <div style={{ fontSize: 12, color: '#9898a6' }}>@{f.username}</div>
+                        <div style={{ fontSize: 11.5, color: '#7e7e8c' }}>@{f.username}</div>
                       )}
                     </div>
                   </div>
-                  {selectedFriendUid === f.uid ? (
-                    <Check size={18} color={activeTheme.accent} />
-                  ) : (
-                    <span style={{ fontSize: 12, color: '#9898a6', fontWeight: 700 }}>Xem ảnh</span>
+                  {selectedFriendUid === f.uid && (
+                    <Check size={17} color={activeTheme.accent} />
                   )}
                 </div>
               ))}
@@ -2450,7 +2387,7 @@ export default function App() {
       )}
 
       {/* ============================================================ */}
-      {/* BOTTOM SHEET: LOCKET GOLD PROFILE, THEMES & WIDGET           */}
+      {/* BOTTOM SHEET: PROFILE & SETTINGS                             */}
       {/* ============================================================ */}
       {showProfileSheet && (
         <div className="sheet-backdrop" onClick={() => setShowProfileSheet(false)}>
@@ -2459,7 +2396,7 @@ export default function App() {
 
             <div className="row-between">
               <div className="row">
-                <div className="profile-ring-btn" style={{ width: 52, height: 52 }}>
+                <div className="profile-ring-btn" style={{ width: 48, height: 48 }}>
                   <div className="profile-ring-inner">
                     {lkSelf?.profilePictureUrl ? (
                       <img src={lkSelf.profilePictureUrl} alt="" />
@@ -2469,38 +2406,21 @@ export default function App() {
                   </div>
                 </div>
                 <div>
-                  <div style={{ fontWeight: 900, fontSize: 17 }}>
+                  <div style={{ fontWeight: 800, fontSize: 16 }}>
                     {lkSelf?.displayName || me.displayName}
                   </div>
-                  <div className="row" style={{ gap: 6, marginTop: 3 }}>
-                    <span
-                      style={{
-                        padding: '2px 8px',
-                        borderRadius: 999,
-                        background: 'var(--gold-grad)',
-                        color: '#141108',
-                        fontSize: 10.5,
-                        fontWeight: 900,
-                      }}
-                    >
-                      GOLD VIP
-                    </span>
-                    <span style={{ fontSize: 12, color: '#9898a6' }}>
-                      {lkSelf?.username ? `@${lkSelf.username}` : locketSession?.email || `@${me.username}`}
-                    </span>
+                  <div style={{ fontSize: 12, color: '#8e8e9c', marginTop: 2 }}>
+                    {lkSelf?.username ? `@${lkSelf.username}` : locketSession?.email || `@${me.username}`}
                   </div>
                 </div>
               </div>
-              <button className="icon-btn" onClick={() => setShowProfileSheet(false)}>
-                <X size={18} />
+              <button className="icon-btn" style={{ width: 34, height: 34 }} onClick={() => setShowProfileSheet(false)}>
+                <X size={16} />
               </button>
             </div>
 
-            {/* Locket Gold Camera Border Themes */}
             <div>
-              <div className="section-label" style={{ marginBottom: 8 }}>
-                Giao diện viền Camera (Locket Gold)
-              </div>
+              <div className="section-label" style={{ marginBottom: 8 }}>Viền</div>
               <div className="theme-swatch-grid">
                 {CAMERA_THEMES.map((t) => (
                   <button
@@ -2515,7 +2435,6 @@ export default function App() {
               </div>
             </div>
 
-            {/* Home Screen Widget Setup */}
             {widgetInfo && (
               <div className="panel" style={{ gap: 10 }}>
                 <div
@@ -2524,12 +2443,10 @@ export default function App() {
                   onClick={() => setShowWidgetBox((v) => !v)}
                 >
                   <div className="row">
-                    <Smartphone size={17} color={activeTheme.accent} />
-                    <span style={{ fontWeight: 800, fontSize: 14 }}>
-                      Cài Widget màn hình chính (iOS / Android)
-                    </span>
+                    <Smartphone size={16} color={activeTheme.accent} />
+                    <span style={{ fontWeight: 700, fontSize: 14 }}>Widget</span>
                   </div>
-                  <ChevronDown size={16} color="#9898a6" />
+                  <ChevronDown size={15} color="#8e8e9c" />
                 </div>
 
                 {showWidgetBox && (
@@ -2541,57 +2458,47 @@ export default function App() {
                         onClick={() => copyText('scriptable', scriptableSnippet)}
                       >
                         {copiedKey === 'scriptable' ? <Check size={13} /> : <Copy size={13} />}
-                        Copy JS
+                        Copy
                       </button>
                     </div>
                     <div className="row-between">
-                      <span className="section-label">Android KWGT URL</span>
+                      <span className="section-label">Android KWGT</span>
                       <button
                         className="btn-secondary"
                         onClick={() => copyText('imgUrl', widgetInfo.imageUrl)}
                       >
                         {copiedKey === 'imgUrl' ? <Check size={13} /> : <Copy size={13} />}
-                        Copy ảnh
+                        Copy
                       </button>
                     </div>
-                    <div className="code-box">{widgetInfo.imageUrl}</div>
                   </>
                 )}
               </div>
             )}
 
-            {/* Locket Bridge Status */}
-            <div className="panel" style={{ gap: 8 }}>
-              <div className="row-between">
-                <div className="row">
-                  <Link2 size={16} color={locketSession ? '#4ade80' : '#9898a6'} />
-                  <span style={{ fontWeight: 800, fontSize: 13.5 }}>
-                    {locketSession ? 'Đang đồng bộ Locket gốc' : 'Chưa liên kết Locket gốc'}
-                  </span>
+            {locketSession && (
+              <div className="panel" style={{ gap: 6 }}>
+                <div className="row-between">
+                  <div className="row">
+                    <Link2 size={15} color="#4ade80" />
+                    <span style={{ fontWeight: 700, fontSize: 13.5 }}>Đồng bộ Locket</span>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={syncToLocket}
+                    onChange={(e) => setSyncToLocket(e.target.checked)}
+                    style={{ accentColor: activeTheme.accent, width: 18, height: 18 }}
+                  />
                 </div>
-                {locketSession && (
-                  <label className="row" style={{ fontSize: 12, color: '#ffe066' }}>
-                    <input
-                      type="checkbox"
-                      checked={syncToLocket}
-                      onChange={(e) => setSyncToLocket(e.target.checked)}
-                      style={{ accentColor: activeTheme.accent }}
-                    />
-                    Tự đẩy ảnh
-                  </label>
-                )}
               </div>
-              {locketSession && (
-                <div style={{ fontSize: 12, color: '#9898a6' }}>{locketSession.email}</div>
-              )}
-            </div>
+            )}
 
             <button
               className="btn-secondary"
-              style={{ width: '100%', color: '#ff7875', borderColor: 'rgba(255,77,79,0.3)' }}
+              style={{ width: '100%', color: '#ff6b6b', borderColor: 'rgba(255,77,79,0.22)' }}
               onClick={handleLogout}
             >
-              <LogOut size={16} /> Đăng xuất
+              <LogOut size={15} /> Đăng xuất
             </button>
           </div>
         </div>
