@@ -60,6 +60,8 @@ export const api = {
     request('/api/locket/friends', { method: 'POST', body: JSON.stringify(payload) }),
   locketFeed: (payload) =>
     request('/api/locket/feed', { method: 'POST', body: JSON.stringify(payload) }),
+  locketViews: (payload) =>
+    request('/api/locket/views', { method: 'POST', body: JSON.stringify(payload) }),
   locketReact: (payload) =>
     request('/api/locket/react', { method: 'POST', body: JSON.stringify(payload) }),
   locketDelete: (payload) =>

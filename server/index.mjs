@@ -573,6 +573,12 @@ function recordFeedDiag(entry) {
   if (recentFeedDiag.length > 5) recentFeedDiag.length = 5;
 }
 
+const recentViewsDiag = []; // Non-sensitive moment views diagnostics (max 5)
+function recordViewsDiag(entry) {
+  recentViewsDiag.unshift({ at: new Date().toISOString(), ...entry });
+  if (recentViewsDiag.length > 5) recentViewsDiag.length = 5;
+}
+
 const app = express();
 app.use(cors());
 app.use(express.json({ limit: '2mb' }));
@@ -605,6 +611,7 @@ app.get(
       ...stats,
       recentLocketUploads,
       recentFeedDiag,
+      recentViewsDiag,
     });
   })
 );
@@ -1611,6 +1618,189 @@ app.post(
       nextCursor,
       hasMore: Boolean(histResult.hasMore && nextCursor),
       source: histResult.ok ? 'firestore_locket_history' : 'latest_only',
+    });
+  })
+);
+
+function parseFlexibleTimestamp(raw) {
+  if (!raw) return { sec: 0, iso: '' };
+  if (typeof raw === 'string') {
+    const ms = Date.parse(raw);
+    if (Number.isFinite(ms)) return { sec: Math.floor(ms / 1000), iso: new Date(ms).toISOString() };
+    const n = Number(raw);
+    if (Number.isFinite(n) && n > 0) {
+      const sec = n > 1e12 ? Math.floor(n / 1000) : Math.floor(n);
+      return { sec, iso: new Date(sec * 1000).toISOString() };
+    }
+    return { sec: 0, iso: '' };
+  }
+  if (typeof raw === 'number' && raw > 0) {
+    const sec = raw > 1e12 ? Math.floor(raw / 1000) : Math.floor(raw);
+    return { sec, iso: new Date(sec * 1000).toISOString() };
+  }
+  if (typeof raw === 'object') {
+    if (raw.iso) return parseFlexibleTimestamp(raw.iso);
+    if (raw.timestampValue) return parseFlexibleTimestamp(raw.timestampValue);
+    if (raw.value !== undefined) return parseFlexibleTimestamp(raw.value);
+    const sec = Number(raw._seconds ?? raw.seconds ?? 0);
+    if (Number.isFinite(sec) && sec > 0) {
+      const ms = sec * 1000 + Math.floor(Number(raw._nanoseconds ?? raw.nanoseconds ?? 0) / 1e6);
+      return { sec, iso: new Date(ms).toISOString() };
+    }
+  }
+  return { sec: 0, iso: '' };
+}
+
+app.post(
+  '/api/locket/views',
+  asyncHandler(async (req, res) => {
+    const idToken = String(req.body.idToken || '').trim();
+    const localId = String(req.body.localId || '').trim();
+    const momentUid = String(req.body.momentUid || '').trim();
+    const appCheckToken = String(req.body.appCheckToken || '').trim();
+    if (!idToken || !momentUid) {
+      return res.status(400).json({ error: 'Thiếu idToken hoặc momentUid.' });
+    }
+
+    const headers = {
+      ...LOCKET_HEADERS_BASE,
+      Authorization: `Bearer ${idToken}`,
+    };
+    if (appCheckToken) headers['X-Firebase-AppCheck'] = appCheckToken;
+
+    const viewsPromise = (async () => {
+      const r = await fetch('https://api.locketcamera.com/getMomentViews', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          data: {
+            moment_uid: momentUid,
+            analytics: buildLocketAnalytics(localId),
+          },
+        }),
+      });
+      const data = await r.json().catch(() => ({}));
+      return { ok: r.ok, http: r.status, data };
+    })();
+
+    const reactionsPromise = (async () => {
+      const out = [];
+      for (const dbName of ['(default)', 'locket']) {
+        try {
+          const url = `https://firestore.googleapis.com/v1/projects/locket-4252a/databases/${encodeURIComponent(dbName)}/documents/moments/${encodeURIComponent(momentUid)}/reactions?pageSize=100`;
+          const r = await fetch(url, { headers: { Authorization: `Bearer ${idToken}` } });
+          if (!r.ok) continue;
+          const j = await r.json().catch(() => ({}));
+          const docs = Array.isArray(j.documents) ? j.documents : [];
+          for (const doc of docs) {
+            const d = decodeFirestoreDoc(doc);
+            if (!d) continue;
+            const uid = d.user || '';
+            const emoji = d.string || d.reaction || d.emoji || '';
+            const ts = parseFlexibleTimestamp(d.created_at || d.date);
+            if (uid && emoji) {
+              out.push({ uid, emoji, createdAt: ts.iso, createdAtSec: ts.sec });
+            }
+          }
+          if (out.length > 0) break;
+        } catch {
+          // ignore
+        }
+      }
+      return out;
+    })();
+
+    const [viewsRes, reactionsRaw] = await Promise.all([viewsPromise, reactionsPromise]);
+    const resultObj = viewsRes.data?.result || viewsRes.data || {};
+    const innerStatus = Number(resultObj.status || viewsRes.http || 200);
+    const innerErrors = Array.isArray(resultObj.errors) ? resultObj.errors : [];
+    const payload = resultObj.data || resultObj || {};
+    const rawViews = Array.isArray(payload.moment_views)
+      ? payload.moment_views
+      : Array.isArray(payload.views)
+        ? payload.views
+        : [];
+
+    recordViewsDiag({
+      http: viewsRes.http,
+      inner: innerStatus,
+      viewsCount: rawViews.length,
+      totalCount: Number(payload.count ?? rawViews.length),
+      reactCount: reactionsRaw.length,
+      sampleKeys: rawViews[0] && typeof rawViews[0] === 'object' ? Object.keys(rawViews[0]) : [],
+      err: innerErrors[0] || viewsRes.data?.error?.message || '',
+    });
+
+    if (!viewsRes.ok || innerStatus >= 400) {
+      const msg =
+        innerErrors[0] ||
+        viewsRes.data?.error?.message ||
+        `Không lấy được danh sách người xem (${innerStatus})`;
+      return res.status(viewsRes.ok ? 400 : viewsRes.http).json({
+        error: msg,
+        reactions: reactionsRaw,
+      });
+    }
+
+    // Group reactions by sender UID
+    const reactByUser = new Map();
+    for (const r of reactionsRaw) {
+      const list = reactByUser.get(r.uid) || [];
+      if (!list.includes(r.emoji)) list.push(r.emoji);
+      reactByUser.set(r.uid, list);
+    }
+
+    const viewerEntries = new Map();
+    for (const v of rawViews) {
+      const uid = typeof v === 'string' ? v : String(v?.user || v?.uid || v?.user_uid || '').trim();
+      if (!uid) continue;
+      const ts =
+        typeof v === 'object'
+          ? parseFlexibleTimestamp(
+              v.viewed_at ?? v.viewedAt ?? v.date ?? v.timestamp ?? v.created_at ?? v.updated_at
+            )
+          : { sec: 0, iso: '' };
+      viewerEntries.set(uid, {
+        uid,
+        viewedAt: ts.iso,
+        viewedAtSec: ts.sec,
+      });
+    }
+
+    // Also include anyone who reacted even if missing from moment_views
+    for (const r of reactionsRaw) {
+      if (!viewerEntries.has(r.uid)) {
+        viewerEntries.set(r.uid, {
+          uid: r.uid,
+          viewedAt: r.createdAt,
+          viewedAtSec: r.createdAtSec,
+        });
+      }
+    }
+
+    const allUids = [...viewerEntries.keys()];
+    const profileMap = await resolveLocketUsersBatch(allUids, idToken, appCheckToken);
+
+    const viewers = allUids
+      .map((uid) => {
+        const entry = viewerEntries.get(uid);
+        const p = profileMap.get(uid);
+        return {
+          uid,
+          displayName: p?.displayName || (uid === localId ? 'Bạn' : uid.slice(0, 8)),
+          username: p?.username || '',
+          profilePictureUrl: p?.profilePictureUrl || '',
+          viewedAt: entry.viewedAt,
+          viewedAtSec: entry.viewedAtSec,
+          reactions: reactByUser.get(uid) || [],
+        };
+      })
+      .sort((a, b) => (b.viewedAtSec || 0) - (a.viewedAtSec || 0));
+
+    res.json({
+      count: Math.max(Number(payload.count ?? 0), viewers.length),
+      viewers,
+      reactionsCount: reactionsRaw.length,
     });
   })
 );

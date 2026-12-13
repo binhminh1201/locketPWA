@@ -107,6 +107,30 @@ function formatRelativeTime(iso) {
   return `${String(d.getDate()).padStart(2, '0')}/${String(d.getMonth() + 1).padStart(2, '0')}`;
 }
 
+function formatExactViewTime(iso) {
+  if (!iso) return 'Đã xem';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return 'Đã xem';
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  const now = new Date();
+  const sameDay =
+    d.getFullYear() === now.getFullYear() &&
+    d.getMonth() === now.getMonth() &&
+    d.getDate() === now.getDate();
+  if (sameDay) return `${hh}:${mm} · Hôm nay`;
+  const yest = new Date(now);
+  yest.setDate(now.getDate() - 1);
+  const isYesterday =
+    d.getFullYear() === yest.getFullYear() &&
+    d.getMonth() === yest.getMonth() &&
+    d.getDate() === yest.getDate();
+  if (isYesterday) return `${hh}:${mm} · Hôm qua`;
+  const dd = String(d.getDate()).padStart(2, '0');
+  const mo = String(d.getMonth() + 1).padStart(2, '0');
+  return `${hh}:${mm} · ${dd}/${mo}`;
+}
+
 function buildScriptableCode(jsonUrl, appUrl) {
   return `// Locket Gold Widget (iOS Scriptable)
 const API_URL = "${jsonUrl}";
@@ -204,6 +228,11 @@ export default function App() {
   const [selectedFriendUid, setSelectedFriendUid] = useState('all');
   const [focusMomentId, setFocusMomentId] = useState('');
   const swipeStartYRef = useRef(null);
+
+  // Moment Viewers Sheet (Who viewed + exact timestamp)
+  const [viewsSheetMoment, setViewsSheetMoment] = useState(null);
+  const [viewsCache, setViewsCache] = useState({}); // { [momentId]: { count, viewers, error } }
+  const [viewsLoading, setViewsLoading] = useState(false);
 
   // Floating Reaction Bursts: { [momentId]: [{ id, emoji, left }] }
   const [bursts, setBursts] = useState({});
@@ -912,6 +941,40 @@ export default function App() {
       } catch (err) {
         showToast(err.message);
       }
+    }
+  }
+
+  async function openMomentViews(moment) {
+    setViewsSheetMoment(moment);
+    const sess = await ensureFreshLocketSession();
+    if (!sess) return;
+    setViewsLoading(true);
+    try {
+      const res = await api.locketViews({
+        idToken: sess.idToken,
+        localId: sess.localId,
+        momentUid: moment.id,
+        appCheckToken: sess.appCheckToken || undefined,
+      });
+      setViewsCache((prev) => ({
+        ...prev,
+        [moment.id]: {
+          count: res.count ?? (res.viewers?.length || 0),
+          viewers: res.viewers || [],
+          error: '',
+        },
+      }));
+    } catch (err) {
+      setViewsCache((prev) => ({
+        ...prev,
+        [moment.id]: {
+          count: prev[moment.id]?.count || 0,
+          viewers: prev[moment.id]?.viewers || [],
+          error: err.message || 'Không tải được lượt xem.',
+        },
+      }));
+    } finally {
+      setViewsLoading(false);
     }
   }
 
@@ -2044,6 +2107,24 @@ export default function App() {
                           ))}
                         </div>
                         <div className="row" style={{ gap: 6 }}>
+                          {isLk && m.isOwner && (
+                            <button
+                              className="icon-btn"
+                              style={{
+                                width: viewsCache[m.id]?.count ? 'auto' : 32,
+                                height: 32,
+                                padding: viewsCache[m.id]?.count ? '0 10px' : 0,
+                                gap: 5,
+                                fontSize: 12,
+                                fontWeight: 800,
+                              }}
+                              onClick={() => openMomentViews(m)}
+                              aria-label="Người xem"
+                            >
+                              <Eye size={14} color={activeTheme.accentLight} />
+                              {viewsCache[m.id]?.count > 0 && <span>{viewsCache[m.id].count}</span>}
+                            </button>
+                          )}
                           <a
                             href={vidSrc || imgSrc}
                             target="_blank"
@@ -2288,6 +2369,88 @@ export default function App() {
               <span style={{ color: '#9898a6', fontSize: 13 }}>
                 {formatRelativeTime(cur.createdAt)}
               </span>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* ============================================================ */}
+      {/* BOTTOM SHEET: MOMENT VIEWERS + EXACT TIMESTAMPS              */}
+      {/* ============================================================ */}
+      {viewsSheetMoment && (() => {
+        const info = viewsCache[viewsSheetMoment.id] || { count: 0, viewers: [], error: '' };
+        return (
+          <div className="sheet-backdrop" onClick={() => setViewsSheetMoment(null)}>
+            <div className="sheet-card" onClick={(e) => e.stopPropagation()}>
+              <div className="sheet-handle" />
+              <div className="row-between">
+                <div className="row" style={{ gap: 8 }}>
+                  <Eye size={17} color={activeTheme.accentLight} />
+                  <span style={{ fontWeight: 800, fontSize: 16 }}>
+                    Người xem{info.count > 0 ? ` (${info.count})` : ''}
+                  </span>
+                </div>
+                <div className="row" style={{ gap: 6 }}>
+                  <button
+                    className="icon-btn"
+                    style={{ width: 34, height: 34 }}
+                    disabled={viewsLoading}
+                    onClick={() => openMomentViews(viewsSheetMoment)}
+                    aria-label="Tải lại"
+                  >
+                    <RefreshCw size={14} />
+                  </button>
+                  <button
+                    className="icon-btn"
+                    style={{ width: 34, height: 34 }}
+                    onClick={() => setViewsSheetMoment(null)}
+                    aria-label="Đóng"
+                  >
+                    <X size={16} />
+                  </button>
+                </div>
+              </div>
+
+              {viewsLoading && info.viewers.length === 0 ? (
+                <div style={{ padding: '24px 0', textAlign: 'center', color: '#8e8e9c', fontSize: 13 }}>
+                  Đang tải...
+                </div>
+              ) : info.error ? (
+                <div className="panel" style={{ textAlign: 'center', color: '#ff8a8a', fontSize: 13 }}>
+                  {info.error}
+                </div>
+              ) : info.viewers.length === 0 ? (
+                <div style={{ padding: '24px 0', textAlign: 'center', color: '#8e8e9c', fontSize: 13.5 }}>
+                  Chưa có ai xem
+                </div>
+              ) : (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                  {info.viewers.map((v) => (
+                    <div key={v.uid} className="friend-list-row" style={{ cursor: 'default' }}>
+                      <div className="row">
+                        <span className="avatar-circle">
+                          {v.profilePictureUrl ? (
+                            <img src={v.profilePictureUrl} alt={v.displayName} />
+                          ) : (
+                            v.displayName.slice(0, 1).toUpperCase()
+                          )}
+                        </span>
+                        <div>
+                          <div style={{ fontWeight: 700, fontSize: 14 }}>{v.displayName}</div>
+                          <div style={{ fontSize: 12, color: '#8e8e9c' }}>
+                            {formatExactViewTime(v.viewedAt)}
+                          </div>
+                        </div>
+                      </div>
+                      {Array.isArray(v.reactions) && v.reactions.length > 0 && (
+                        <span style={{ fontSize: 18, letterSpacing: 2 }}>
+                          {v.reactions.join('')}
+                        </span>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
           </div>
         );
