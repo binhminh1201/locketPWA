@@ -1657,9 +1657,9 @@ export default function App() {
     resolvedOverlay.text_color
   );
 
-  const totalUnreadChats = useMemo(
-    () => lkConversations.reduce((sum, c) => sum + (c.unreadCount > 0 ? c.unreadCount : !c.isRead ? 1 : 0), 0),
-    [lkConversations]
+  const totalUnreadChats = lkConversations.reduce(
+    (sum, c) => sum + (c.unreadCount > 0 ? c.unreadCount : !c.isRead ? 1 : 0),
+    0
   );
 
   return (
