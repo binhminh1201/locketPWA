@@ -1,0 +1,46 @@
+const TOKEN_KEY = 'locket_gold_token';
+
+export function getToken() {
+  return localStorage.getItem(TOKEN_KEY) || '';
+}
+
+export function setToken(token) {
+  if (token) localStorage.setItem(TOKEN_KEY, token);
+  else localStorage.removeItem(TOKEN_KEY);
+}
+
+async function request(path, options = {}) {
+  const token = getToken();
+  const headers = { ...(options.headers || {}) };
+  if (token) headers.Authorization = `Bearer ${token}`;
+  if (!(options.body instanceof FormData) && options.body && !headers['Content-Type']) {
+    headers['Content-Type'] = 'application/json';
+  }
+
+  const res = await fetch(path, { ...options, headers });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data.error || `Request failed (${res.status})`);
+  }
+  return data;
+}
+
+export const api = {
+  register: (payload) =>
+    request('/api/auth/register', { method: 'POST', body: JSON.stringify(payload) }),
+  login: (payload) =>
+    request('/api/auth/login', { method: 'POST', body: JSON.stringify(payload) }),
+  logout: () => request('/api/auth/logout', { method: 'POST' }),
+  me: () => request('/api/me'),
+  updateProfile: (payload) =>
+    request('/api/me/profile', { method: 'POST', body: JSON.stringify(payload) }),
+  addFriend: (query) =>
+    request('/api/friends/add', { method: 'POST', body: JSON.stringify({ query }) }),
+  getMoments: (authorId = 'all') =>
+    request(`/api/moments?authorId=${encodeURIComponent(authorId)}`),
+  uploadMoment: (formData) =>
+    request('/api/moments', { method: 'POST', body: formData }),
+  reactMoment: (id, emoji) =>
+    request(`/api/moments/${id}/react`, { method: 'POST', body: JSON.stringify({ emoji }) }),
+  deleteMoment: (id) => request(`/api/moments/${id}`, { method: 'DELETE' }),
+};

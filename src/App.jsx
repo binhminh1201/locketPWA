@@ -1,0 +1,1117 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Camera,
+  Check,
+  Copy,
+  Crown,
+  Download,
+  Grid3X3,
+  Heart,
+  ImagePlus,
+  Layers,
+  LogOut,
+  RefreshCw,
+  Send,
+  Smartphone,
+  Sparkles,
+  SwitchCamera,
+  Trash2,
+  UserPlus,
+  Users,
+  X,
+} from 'lucide-react';
+import { api, getToken, setToken } from './api.js';
+import {
+  BADGE_PRESETS,
+  CAPTION_STYLES,
+  FILTERS,
+  renderSquareMomentBlob,
+} from './utils/canvasRender.js';
+
+const AVATAR_CHOICES = ['👑', '⚡', '🔥', '🦊', '🐱', '🌙', '🎧', '💎'];
+const QUICK_REACTIONS = ['❤️', '🔥', '😂', '🥹', '✨'];
+
+function formatRelativeTime(iso) {
+  const diffSec = Math.max(0, Math.floor((Date.now() - new Date(iso).getTime()) / 1000));
+  if (diffSec < 60) return 'vừa xong';
+  const min = Math.floor(diffSec / 60);
+  if (min < 60) return `${min} phút trước`;
+  const hr = Math.floor(min / 60);
+  if (hr < 24) return `${hr} giờ trước`;
+  const day = Math.floor(hr / 24);
+  return `${day} ngày trước`;
+}
+
+function buildScriptableCode(jsonUrl, appUrl) {
+  return `// Locket Gold Widget (iOS Scriptable)
+const API_URL = "${jsonUrl}";
+const APP_URL = "${appUrl}";
+
+const w = new ListWidget();
+w.url = APP_URL;
+w.setPadding(12, 12, 12, 12);
+w.backgroundColor = new Color("#0A0A0C");
+
+try {
+  const data = await new Request(API_URL).loadJSON();
+  if (!data.empty && data.imageUrl) {
+    const img = await new Request(data.imageUrl).loadImage();
+    w.backgroundImage = img;
+    w.addSpacer();
+
+    const row = w.addStack();
+    row.backgroundColor = new Color("#000000", 0.62);
+    row.cornerRadius = 12;
+    row.setPadding(5, 9, 5, 9);
+    const label = data.caption
+      ? \`\${data.authorName}: \${data.caption}\`
+      : \`\${data.authorAvatar || "✨"} \${data.authorName}\`;
+    const txt = row.addText(label);
+    txt.font = Font.boldSystemFont(12);
+    txt.textColor = Color.white();
+    txt.lineLimit = 1;
+  } else {
+    const t = w.addText("Locket Gold\\nChưa có ảnh mới");
+    t.textColor = new Color("#FFE066");
+    t.font = Font.boldSystemFont(14);
+    t.centerAlignText();
+  }
+} catch (err) {
+  const t = w.addText("Không tải được ảnh");
+  t.textColor = Color.red();
+  t.font = Font.systemFont(12);
+}
+
+if (config.runsInWidget) Script.setWidget(w);
+else await w.presentSmall();
+Script.complete();`;
+}
+
+export default function App() {
+  const [authReady, setAuthReady] = useState(false);
+  const [me, setMe] = useState(null);
+  const [friends, setFriends] = useState([]);
+  const [widgetInfo, setWidgetInfo] = useState(null);
+
+  const [authMode, setAuthMode] = useState('login');
+  const [username, setUsername] = useState('');
+  const [displayName, setDisplayName] = useState('');
+  const [password, setPassword] = useState('');
+  const [avatarEmoji, setAvatarEmoji] = useState('👑');
+  const [authLoading, setAuthLoading] = useState(false);
+
+  const [tab, setTab] = useState('studio'); // 'studio' | 'feed' | 'friends'
+  const [toast, setToast] = useState('');
+
+  // Feed state
+  const [moments, setMoments] = useState([]);
+  const [feedAuthor, setFeedAuthor] = useState('all');
+  const [feedMode, setFeedMode] = useState('stream'); // 'stream' | 'grid'
+  const [loadingFeed, setLoadingFeed] = useState(false);
+
+  // Camera & Custom Upload Studio state
+  const videoRef = useRef(null);
+  const streamRef = useRef(null);
+  const fileInputRef = useRef(null);
+  const previewImgRef = useRef(null);
+
+  const [facingMode, setFacingMode] = useState('user');
+  const [cameraError, setCameraError] = useState('');
+  const [draft, setDraft] = useState(null); // { type: 'image'|'video', url, file?, fromCamera? }
+  const [caption, setCaption] = useState('');
+  const [captionStyleId, setCaptionStyleId] = useState('gold');
+  const [filterId, setFilterId] = useState('none');
+  const [badgeId, setBadgeId] = useState('none');
+  const [badgeCustom, setBadgeCustom] = useState('');
+  const [zoom, setZoom] = useState(1);
+  const [bakeOverlays, setBakeOverlays] = useState(true);
+  const [selectedRecipients, setSelectedRecipients] = useState(['all']);
+  const [uploading, setUploading] = useState(false);
+
+  // Friends & Widget state
+  const [friendQuery, setFriendQuery] = useState('');
+  const [copiedKey, setCopiedKey] = useState('');
+
+  function showToast(msg) {
+    setToast(msg);
+    window.clearTimeout(showToast._t);
+    showToast._t = window.setTimeout(() => setToast(''), 2600);
+  }
+
+  async function loadSession() {
+    if (!getToken()) {
+      setAuthReady(true);
+      return;
+    }
+    try {
+      const data = await api.me();
+      setMe(data.user);
+      setFriends(data.friends || []);
+      setWidgetInfo(data.widget || null);
+    } catch {
+      setToken('');
+      setMe(null);
+    } finally {
+      setAuthReady(true);
+    }
+  }
+
+  async function loadMoments(author = feedAuthor) {
+    setLoadingFeed(true);
+    try {
+      const data = await api.getMoments(author);
+      setMoments(data.moments || []);
+    } catch (err) {
+      showToast(err.message);
+    } finally {
+      setLoadingFeed(false);
+    }
+  }
+
+  useEffect(() => {
+    loadSession();
+  }, []);
+
+  useEffect(() => {
+    if (me) loadMoments(feedAuthor);
+  }, [me, feedAuthor]);
+
+  // Camera lifecycle
+  useEffect(() => {
+    const shouldRunCamera = Boolean(me && tab === 'studio' && !draft);
+    if (!shouldRunCamera) {
+      stopCamera();
+      return;
+    }
+    startCamera(facingMode);
+    return () => stopCamera();
+  }, [me, tab, draft, facingMode]);
+
+  function stopCamera() {
+    if (streamRef.current) {
+      streamRef.current.getTracks().forEach((t) => t.stop());
+      streamRef.current = null;
+    }
+  }
+
+  async function startCamera(facing) {
+    stopCamera();
+    setCameraError('');
+    if (!navigator.mediaDevices?.getUserMedia) {
+      setCameraError('Trình duyệt cần HTTPS hoặc localhost để mở camera. Bạn vẫn có thể chọn ảnh từ thư viện.');
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: facing, width: { ideal: 1080 }, height: { ideal: 1080 } },
+        audio: false,
+      });
+      streamRef.current = stream;
+      if (videoRef.current) {
+        videoRef.current.srcObject = stream;
+      }
+    } catch {
+      setCameraError('Chưa cấp quyền camera — bấm nút Thư viện để chọn ảnh/video tùy biến.');
+    }
+  }
+
+  async function handleAuthSubmit(e) {
+    e.preventDefault();
+    setAuthLoading(true);
+    try {
+      const res =
+        authMode === 'register'
+          ? await api.register({ username, displayName, password, avatarEmoji })
+          : await api.login({ username, password });
+      setToken(res.token);
+      await loadSession();
+      showToast(authMode === 'register' ? 'Đã tạo tài khoản Gold!' : 'Đăng nhập thành công!');
+    } catch (err) {
+      showToast(err.message);
+    } finally {
+      setAuthLoading(false);
+    }
+  }
+
+  async function handleLogout() {
+    try {
+      await api.logout();
+    } catch {
+      // ignore
+    }
+    stopCamera();
+    setToken('');
+    setMe(null);
+    setMoments([]);
+    setDraft(null);
+  }
+
+  function handleCapturePhoto() {
+    const video = videoRef.current;
+    if (!video || !video.videoWidth) {
+      fileInputRef.current?.click();
+      return;
+    }
+    const canvas = document.createElement('canvas');
+    const side = Math.min(video.videoWidth, video.videoHeight);
+    canvas.width = 1080;
+    canvas.height = 1080;
+    const ctx = canvas.getContext('2d');
+    const sx = (video.videoWidth - side) / 2;
+    const sy = (video.videoHeight - side) / 2;
+    if (facingMode === 'user') {
+      ctx.translate(1080, 0);
+      ctx.scale(-1, 1);
+    }
+    ctx.drawImage(video, sx, sy, side, side, 0, 0, 1080, 1080);
+    const dataUrl = canvas.toDataURL('image/jpeg', 0.94);
+    setDraft({ type: 'image', url: dataUrl, fromCamera: true });
+    setZoom(1);
+  }
+
+  function handlePickGallery(e) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const isVideo = file.type.startsWith('video/');
+    const url = URL.createObjectURL(file);
+    setDraft({ type: isVideo ? 'video' : 'image', url, file, fromCamera: false });
+    setZoom(1);
+    e.target.value = '';
+  }
+
+  function clearDraft() {
+    if (draft?.url?.startsWith('blob:')) URL.revokeObjectURL(draft.url);
+    setDraft(null);
+    setCaption('');
+    setFilterId('none');
+    setBadgeId('none');
+    setBadgeCustom('');
+    setZoom(1);
+  }
+
+  const resolvedBadgeText = useMemo(() => {
+    const preset = BADGE_PRESETS.find((b) => b.id === badgeId);
+    if (!preset || preset.id === 'none') return '';
+    if (preset.id === 'time' && !badgeCustom.trim()) {
+      const now = new Date();
+      return `${preset.prefix}${now.toLocaleTimeString('vi-VN', { hour: '2-digit', minute: '2-digit' })}`;
+    }
+    if (preset.id === 'crown' && !badgeCustom.trim()) {
+      return `${preset.prefix}Locket Gold`;
+    }
+    return `${preset.prefix}${badgeCustom.trim() || preset.label}`;
+  }, [badgeId, badgeCustom]);
+
+  function toggleRecipient(id) {
+    if (id === 'all') {
+      setSelectedRecipients(['all']);
+      return;
+    }
+    setSelectedRecipients((prev) => {
+      const cleaned = prev.filter((x) => x !== 'all');
+      const next = cleaned.includes(id) ? cleaned.filter((x) => x !== id) : [...cleaned, id];
+      return next.length === 0 ? ['all'] : next;
+    });
+  }
+
+  async function handlePublishMoment() {
+    if (!draft) return;
+    setUploading(true);
+    try {
+      const form = new FormData();
+      if (draft.type === 'video' && draft.file) {
+        form.append('media', draft.file, draft.file.name || 'moment.mp4');
+      } else {
+        const imgEl = previewImgRef.current;
+        if (!imgEl) throw new Error('Ảnh xem trước chưa sẵn sàng.');
+        const blob = await renderSquareMomentBlob({
+          source: imgEl,
+          mirror: false,
+          zoom,
+          filterId,
+          caption,
+          captionStyleId,
+          badgeText: resolvedBadgeText,
+          bakeOverlays,
+        });
+        form.append('media', blob, `locket_${Date.now()}.jpg`);
+      }
+      form.append('caption', caption);
+      form.append('captionStyle', captionStyleId);
+      form.append('badgeType', badgeId);
+      form.append('badgeText', resolvedBadgeText);
+      form.append('filter', filterId);
+      form.append('recipients', JSON.stringify(selectedRecipients));
+
+      await api.uploadMoment(form);
+      clearDraft();
+      await loadMoments('all');
+      setFeedAuthor('all');
+      setTab('feed');
+      showToast('Đã gửi khoảnh khắc + cập nhật Widget!');
+    } catch (err) {
+      showToast(err.message);
+    } finally {
+      setUploading(false);
+    }
+  }
+
+  async function handleReact(momentId, emoji) {
+    try {
+      const res = await api.reactMoment(momentId, emoji);
+      setMoments((prev) =>
+        prev.map((m) => (m.id === momentId ? { ...m, reactions: res.reactions } : m))
+      );
+      showToast(`Đã thả ${emoji}`);
+    } catch (err) {
+      showToast(err.message);
+    }
+  }
+
+  async function handleDelete(momentId) {
+    try {
+      await api.deleteMoment(momentId);
+      setMoments((prev) => prev.filter((m) => m.id !== momentId));
+      showToast('Đã xóa bài.');
+    } catch (err) {
+      showToast(err.message);
+    }
+  }
+
+  async function handleAddFriend(e) {
+    e.preventDefault();
+    if (!friendQuery.trim()) return;
+    try {
+      const res = await api.addFriend(friendQuery.trim());
+      setFriendQuery('');
+      await loadSession();
+      showToast(`Đã kết bạn với ${res.friend.displayName}`);
+    } catch (err) {
+      showToast(err.message);
+    }
+  }
+
+  async function copyText(key, text) {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedKey(key);
+      showToast('Đã copy vào clipboard!');
+      setTimeout(() => setCopiedKey(''), 1800);
+    } catch {
+      showToast('Không copy tự động được — hãy bôi đen copy thủ công.');
+    }
+  }
+
+  if (!authReady) {
+    return (
+      <div className="auth-wrap" style={{ alignItems: 'center' }}>
+        <Crown size={40} color="#FFB800" />
+        <div style={{ color: '#9a9aa6', fontWeight: 700 }}>Đang khởi động Locket Gold...</div>
+      </div>
+    );
+  }
+
+  if (!me) {
+    return (
+      <div className="auth-wrap">
+        {toast && <div className="toast">{toast}</div>}
+        <div style={{ textAlign: 'center', marginBottom: 8 }}>
+          <div
+            style={{
+              width: 68,
+              height: 68,
+              borderRadius: 22,
+              background: 'linear-gradient(135deg,#FFE066,#FFB800,#FF7A00)',
+              margin: '0 auto 14px',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              color: '#141108',
+            }}
+          >
+            <Crown size={36} />
+          </div>
+          <h1 style={{ margin: 0, fontSize: 26 }}>
+            Locket <span className="gold-text">Gold</span> PWA
+          </h1>
+          <p style={{ margin: '6px 0 0', color: '#9a9aa6', fontSize: 13 }}>
+            Upload tùy biến + Widget màn hình chính iOS & Android
+          </p>
+        </div>
+
+        <form className="panel" onSubmit={handleAuthSubmit}>
+          <div className="row">
+            <button
+              type="button"
+              className={`chip ${authMode === 'login' ? 'active' : ''}`}
+              style={{ flex: 1 }}
+              onClick={() => setAuthMode('login')}
+            >
+              Đăng nhập
+            </button>
+            <button
+              type="button"
+              className={`chip ${authMode === 'register' ? 'active' : ''}`}
+              style={{ flex: 1 }}
+              onClick={() => setAuthMode('register')}
+            >
+              Tạo tài khoản mới
+            </button>
+          </div>
+
+          <input
+            className="input"
+            placeholder="Username (vd: neon)"
+            value={username}
+            onChange={(e) => setUsername(e.target.value)}
+            required
+          />
+
+          {authMode === 'register' && (
+            <>
+              <input
+                className="input"
+                placeholder="Tên hiển thị"
+                value={displayName}
+                onChange={(e) => setDisplayName(e.target.value)}
+              />
+              <div>
+                <div className="section-label" style={{ marginBottom: 8 }}>
+                  Chọn Avatar
+                </div>
+                <div className="chip-row">
+                  {AVATAR_CHOICES.map((em) => (
+                    <button
+                      key={em}
+                      type="button"
+                      className={`chip ${avatarEmoji === em ? 'active' : ''}`}
+                      onClick={() => setAvatarEmoji(em)}
+                    >
+                      {em}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </>
+          )}
+
+          <input
+            className="input"
+            type="password"
+            placeholder="Mật khẩu / PIN (tối thiểu 3 ký tự)"
+            value={password}
+            onChange={(e) => setPassword(e.target.value)}
+            required
+          />
+
+          <button className="btn-gold" disabled={authLoading}>
+            <Sparkles size={18} />
+            {authLoading
+              ? 'Đang xử lý...'
+              : authMode === 'register'
+                ? 'Vào Locket Gold'
+                : 'Đăng nhập'}
+          </button>
+        </form>
+      </div>
+    );
+  }
+
+  const activeFilter = FILTERS.find((f) => f.id === filterId) || FILTERS[0];
+  const activeCaptionStyle =
+    CAPTION_STYLES.find((s) => s.id === captionStyleId) || CAPTION_STYLES[0];
+  const scriptableSnippet = widgetInfo
+    ? buildScriptableCode(widgetInfo.jsonUrl, widgetInfo.appUrl)
+    : '';
+
+  return (
+    <div className="app-shell">
+      {toast && <div className="toast">{toast}</div>}
+
+      <header className="topbar">
+        <div className="brand-pill">
+          <Crown size={16} color="#FFB800" />
+          <span>Locket</span>
+          <span className="gold-text">GOLD</span>
+        </div>
+        <div className="row">
+          <div className="chip" style={{ cursor: 'default' }}>
+            {me.avatarEmoji} {me.displayName}
+          </div>
+          <button className="icon-btn" onClick={handleLogout} title="Đăng xuất">
+            <LogOut size={17} />
+          </button>
+        </div>
+      </header>
+
+      <main className="main-content">
+        {/* === TAB 1: CAMERA & CUSTOM UPLOAD STUDIO === */}
+        {tab === 'studio' && (
+          <>
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept="image/*,video/*"
+              style={{ display: 'none' }}
+              onChange={handlePickGallery}
+            />
+
+            <div className="squircle-frame">
+              {!draft ? (
+                cameraError ? (
+                  <div
+                    style={{
+                      width: '100%',
+                      height: '100%',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      padding: 24,
+                      textAlign: 'center',
+                      gap: 14,
+                    }}
+                  >
+                    <ImagePlus size={44} color="#FFB800" />
+                    <div style={{ color: '#c4c4d0', fontSize: 14, lineHeight: 1.45 }}>
+                      {cameraError}
+                    </div>
+                    <button
+                      className="btn-gold"
+                      style={{ width: 'auto', padding: '11px 20px' }}
+                      onClick={() => fileInputRef.current?.click()}
+                    >
+                      <ImagePlus size={18} /> Chọn ảnh / video từ máy
+                    </button>
+                  </div>
+                ) : (
+                  <video
+                    ref={videoRef}
+                    autoPlay
+                    playsInline
+                    muted
+                    className="squircle-media"
+                    style={{
+                      transform: facingMode === 'user' ? 'scaleX(-1)' : 'none',
+                      filter: activeFilter.css,
+                    }}
+                  />
+                )
+              ) : draft.type === 'video' ? (
+                <video
+                  src={draft.url}
+                  controls
+                  autoPlay
+                  loop
+                  playsInline
+                  className="squircle-media"
+                />
+              ) : (
+                <img
+                  ref={previewImgRef}
+                  src={draft.url}
+                  alt="Preview"
+                  className="squircle-media"
+                  style={{
+                    filter: activeFilter.css,
+                    transform: `scale(${zoom})`,
+                    transition: 'transform 0.08s linear',
+                  }}
+                />
+              )}
+
+              {draft && resolvedBadgeText && (
+                <div className="overlay-badge">{resolvedBadgeText}</div>
+              )}
+
+              {draft && caption.trim() && (
+                <div
+                  className="overlay-caption"
+                  style={{
+                    background: activeCaptionStyle.bg,
+                    color: activeCaptionStyle.fg,
+                    border: `1px solid ${activeCaptionStyle.border}`,
+                  }}
+                >
+                  {caption}
+                </div>
+              )}
+
+              {draft && (
+                <button
+                  className="icon-btn"
+                  style={{ position: 'absolute', top: 14, right: 14, background: 'rgba(0,0,0,0.65)' }}
+                  onClick={clearDraft}
+                  title="Hủy ảnh"
+                >
+                  <X size={18} />
+                </button>
+              )}
+            </div>
+
+            {!draft ? (
+              <div className="camera-controls">
+                <button
+                  className="action-circle"
+                  onClick={() => fileInputRef.current?.click()}
+                  title="Chọn ảnh/video từ thư viện"
+                >
+                  <ImagePlus size={22} />
+                </button>
+                <button className="shutter-btn" onClick={handleCapturePhoto} title="Chụp ảnh">
+                  <div className="shutter-inner" />
+                </button>
+                <button
+                  className="action-circle"
+                  onClick={() => setFacingMode((m) => (m === 'user' ? 'environment' : 'user'))}
+                  title="Đổi camera"
+                >
+                  <SwitchCamera size={22} />
+                </button>
+              </div>
+            ) : (
+              <div className="panel">
+                <input
+                  className="input"
+                  placeholder="Viết caption Locket Gold..."
+                  value={caption}
+                  onChange={(e) => setCaption(e.target.value)}
+                  maxLength={120}
+                />
+
+                <div>
+                  <div className="section-label" style={{ marginBottom: 6 }}>
+                    Style Caption Gold
+                  </div>
+                  <div className="chip-row">
+                    {CAPTION_STYLES.map((s) => (
+                      <button
+                        key={s.id}
+                        type="button"
+                        className={`chip ${captionStyleId === s.id ? 'active' : ''}`}
+                        onClick={() => setCaptionStyleId(s.id)}
+                      >
+                        {s.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {draft.type === 'image' && (
+                  <>
+                    <div>
+                      <div className="section-label" style={{ marginBottom: 6 }}>
+                        Bộ lọc màu
+                      </div>
+                      <div className="chip-row">
+                        {FILTERS.map((f) => (
+                          <button
+                            key={f.id}
+                            type="button"
+                            className={`chip ${filterId === f.id ? 'active' : ''}`}
+                            onClick={() => setFilterId(f.id)}
+                          >
+                            {f.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div>
+                      <div className="row-between" style={{ marginBottom: 4 }}>
+                        <span className="section-label">Zoom crop 1:1</span>
+                        <span style={{ fontSize: 12, color: '#ffe066', fontWeight: 700 }}>
+                          {zoom.toFixed(1)}x
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min="1"
+                        max="2.5"
+                        step="0.1"
+                        value={zoom}
+                        onChange={(e) => setZoom(Number(e.target.value))}
+                        style={{ width: '100%', accentColor: '#FFB800' }}
+                      />
+                    </div>
+                  </>
+                )}
+
+                <div>
+                  <div className="section-label" style={{ marginBottom: 6 }}>
+                    Smart Badge (Giờ / Nhạc / Vị trí / Gold)
+                  </div>
+                  <div className="chip-row">
+                    {BADGE_PRESETS.map((b) => (
+                      <button
+                        key={b.id}
+                        type="button"
+                        className={`chip ${badgeId === b.id ? 'active' : ''}`}
+                        onClick={() => setBadgeId(b.id)}
+                      >
+                        {b.prefix}
+                        {b.label}
+                      </button>
+                    ))}
+                  </div>
+                  {badgeId !== 'none' && (
+                    <input
+                      className="input"
+                      style={{ marginTop: 8 }}
+                      placeholder="Nội dung badge tùy chỉnh (để trống dùng mặc định)"
+                      value={badgeCustom}
+                      onChange={(e) => setBadgeCustom(e.target.value)}
+                      maxLength={40}
+                    />
+                  )}
+                </div>
+
+                {draft.type === 'image' && (
+                  <label className="row" style={{ fontSize: 13, color: '#c4c4d0', cursor: 'pointer' }}>
+                    <input
+                      type="checkbox"
+                      checked={bakeOverlays}
+                      onChange={(e) => setBakeOverlays(e.target.checked)}
+                      style={{ accentColor: '#FFB800' }}
+                    />
+                    Ghi trực tiếp caption & badge vào ảnh (hiển thị đẹp trên Widget)
+                  </label>
+                )}
+
+                <div>
+                  <div className="section-label" style={{ marginBottom: 6 }}>
+                    Gửi tới
+                  </div>
+                  <div className="chip-row">
+                    <button
+                      type="button"
+                      className={`chip ${selectedRecipients.includes('all') ? 'active' : ''}`}
+                      onClick={() => toggleRecipient('all')}
+                    >
+                      Tất cả ({friends.length})
+                    </button>
+                    {friends.map((f) => (
+                      <button
+                        key={f.id}
+                        type="button"
+                        className={`chip ${selectedRecipients.includes(f.id) ? 'active' : ''}`}
+                        onClick={() => toggleRecipient(f.id)}
+                      >
+                        {f.avatarEmoji} {f.displayName}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <button className="btn-gold" disabled={uploading} onClick={handlePublishMoment}>
+                  <Send size={18} />
+                  {uploading ? 'Đang đăng...' : 'Gửi khoảnh khắc'}
+                </button>
+              </div>
+            )}
+          </>
+        )}
+
+        {/* === TAB 2: FEED & UNLIMITED HISTORY GRID === */}
+        {tab === 'feed' && (
+          <>
+            <div className="row-between">
+              <div className="chip-row" style={{ flex: 1 }}>
+                <button
+                  className={`chip ${feedAuthor === 'all' ? 'active' : ''}`}
+                  onClick={() => setFeedAuthor('all')}
+                >
+                  Tất cả
+                </button>
+                <button
+                  className={`chip ${feedAuthor === me.id ? 'active' : ''}`}
+                  onClick={() => setFeedAuthor(me.id)}
+                >
+                  Của tôi
+                </button>
+                {friends.map((f) => (
+                  <button
+                    key={f.id}
+                    className={`chip ${feedAuthor === f.id ? 'active' : ''}`}
+                    onClick={() => setFeedAuthor(f.id)}
+                  >
+                    {f.avatarEmoji} {f.displayName}
+                  </button>
+                ))}
+              </div>
+              <button
+                className="icon-btn"
+                onClick={() => setFeedMode((m) => (m === 'stream' ? 'grid' : 'stream'))}
+                title="Đổi chế độ xem Lưới / Stream"
+              >
+                {feedMode === 'stream' ? <Grid3X3 size={18} /> : <Layers size={18} />}
+              </button>
+              <button className="icon-btn" onClick={() => loadMoments(feedAuthor)} title="Tải lại">
+                <RefreshCw size={17} />
+              </button>
+            </div>
+
+            {loadingFeed && moments.length === 0 ? (
+              <div className="panel" style={{ textAlign: 'center', color: '#9a9aa6' }}>
+                Đang tải khoảnh khắc...
+              </div>
+            ) : moments.length === 0 ? (
+              <div className="panel" style={{ textAlign: 'center', padding: 28 }}>
+                <div style={{ fontSize: 32, marginBottom: 8 }}>📸</div>
+                <div style={{ fontWeight: 700, marginBottom: 6 }}>Chưa có khoảnh khắc nào</div>
+                <div style={{ color: '#9a9aa6', fontSize: 13, marginBottom: 14 }}>
+                  Chụp hoặc chọn ảnh tùy biến từ thư viện để đăng bài đầu tiên.
+                </div>
+                <button className="btn-gold" onClick={() => setTab('studio')}>
+                  <Camera size={18} /> Mở Studio
+                </button>
+              </div>
+            ) : feedMode === 'grid' ? (
+              <div className="history-grid">
+                {moments.map((m) => (
+                  <div
+                    key={m.id}
+                    className="grid-tile"
+                    onClick={() => setFeedMode('stream')}
+                    title={m.caption || m.authorName}
+                  >
+                    {m.mediaType === 'video' ? (
+                      <video src={m.mediaUrl} muted playsInline />
+                    ) : (
+                      <img src={m.mediaUrl} alt={m.caption || 'moment'} loading="lazy" />
+                    )}
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <div>
+                {moments.map((m) => {
+                  const styleObj =
+                    CAPTION_STYLES.find((s) => s.id === m.captionStyle) || CAPTION_STYLES[0];
+                  return (
+                    <article key={m.id} className="moment-card">
+                      <div className="moment-meta">
+                        <div className="author-pill">
+                          <span className="avatar-circle">{m.authorAvatar}</span>
+                          <div>
+                            <div>{m.authorName}</div>
+                            <div style={{ fontSize: 11, color: '#9a9aa6', fontWeight: 500 }}>
+                              {formatRelativeTime(m.createdAt)}
+                            </div>
+                          </div>
+                        </div>
+                        <div className="row">
+                          <a
+                            href={m.mediaUrl}
+                            download
+                            className="icon-btn"
+                            title="Tải ảnh gốc"
+                            style={{ textDecoration: 'none' }}
+                          >
+                            <Download size={16} />
+                          </a>
+                          {m.isOwner && (
+                            <button
+                              className="icon-btn"
+                              onClick={() => handleDelete(m.id)}
+                              title="Xóa"
+                            >
+                              <Trash2 size={16} color="#ff4d4f" />
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="squircle-frame">
+                        {m.mediaType === 'video' ? (
+                          <video
+                            src={m.mediaUrl}
+                            controls
+                            playsInline
+                            className="squircle-media"
+                          />
+                        ) : (
+                          <img
+                            src={m.mediaUrl}
+                            alt={m.caption || 'Locket'}
+                            className="squircle-media"
+                            loading="lazy"
+                          />
+                        )}
+                        {m.mediaType === 'video' && m.caption && (
+                          <div
+                            className="overlay-caption"
+                            style={{
+                              background: styleObj.bg,
+                              color: styleObj.fg,
+                              border: `1px solid ${styleObj.border}`,
+                            }}
+                          >
+                            {m.caption}
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="react-bar">
+                        <div className="row" style={{ gap: 2 }}>
+                          {QUICK_REACTIONS.map((em) => (
+                            <button
+                              key={em}
+                              className="react-btn"
+                              onClick={() => handleReact(m.id, em)}
+                            >
+                              {em}
+                            </button>
+                          ))}
+                        </div>
+                        {m.reactions?.length > 0 && (
+                          <div style={{ fontSize: 12, color: '#ffe066', fontWeight: 700, paddingRight: 8 }}>
+                            {m.reactions.slice(-3).map((r) => r.emoji).join(' ')} {m.reactions.length}
+                          </div>
+                        )}
+                      </div>
+                    </article>
+                  );
+                })}
+              </div>
+            )}
+          </>
+        )}
+
+        {/* === TAB 3: FRIENDS & WIDGET SETUP === */}
+        {tab === 'friends' && (
+          <>
+            <div className="panel">
+              <div className="row-between">
+                <div>
+                  <div className="section-label">Mã mời của bạn</div>
+                  <div style={{ fontSize: 20, fontWeight: 800, marginTop: 4 }} className="gold-text">
+                    {me.inviteCode}
+                  </div>
+                  <div style={{ fontSize: 12, color: '#9a9aa6' }}>username: @{me.username}</div>
+                </div>
+                <button
+                  className="btn-secondary"
+                  onClick={() => copyText('invite', me.inviteCode)}
+                >
+                  {copiedKey === 'invite' ? <Check size={15} /> : <Copy size={15} />}
+                  Copy mã
+                </button>
+              </div>
+
+              <form className="row" onSubmit={handleAddFriend}>
+                <input
+                  className="input"
+                  placeholder="Nhập username hoặc mã mời bạn bè..."
+                  value={friendQuery}
+                  onChange={(e) => setFriendQuery(e.target.value)}
+                />
+                <button className="btn-gold" style={{ width: 'auto', padding: '12px 16px' }}>
+                  <UserPlus size={18} />
+                </button>
+              </form>
+
+              <div>
+                <div className="section-label" style={{ marginBottom: 8 }}>
+                  Bạn bè ({friends.length})
+                </div>
+                {friends.length === 0 ? (
+                  <div style={{ fontSize: 13, color: '#9a9aa6' }}>
+                    Chưa có bạn bè. Gửi mã mời cho bạn bè cùng đăng ký để ảnh tự hiện lên Widget của nhau.
+                  </div>
+                ) : (
+                  <div className="chip-row">
+                    {friends.map((f) => (
+                      <div key={f.id} className="chip">
+                        {f.avatarEmoji} {f.displayName} (@{f.username})
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {widgetInfo && (
+              <div className="panel">
+                <div className="row">
+                  <Smartphone size={18} color="#FFB800" />
+                  <div style={{ fontWeight: 800, fontSize: 15 }}>
+                    Cài Home Screen Widget (iOS & Android)
+                  </div>
+                </div>
+
+                <div>
+                  <div className="row-between" style={{ marginBottom: 6 }}>
+                    <span className="section-label">1. iOS — Scriptable (Free trên App Store)</span>
+                    <button
+                      className="btn-secondary"
+                      onClick={() => copyText('scriptable', scriptableSnippet)}
+                    >
+                      {copiedKey === 'scriptable' ? <Check size={14} /> : <Copy size={14} />}
+                      Copy JS
+                    </button>
+                  </div>
+                  <div className="code-box" style={{ maxHeight: 140 }}>
+                    {scriptableSnippet}
+                  </div>
+                </div>
+
+                <div>
+                  <div className="row-between" style={{ marginBottom: 6 }}>
+                    <span className="section-label">2. Android — KWGT Direct Image URL</span>
+                    <button
+                      className="btn-secondary"
+                      onClick={() => copyText('imgUrl', widgetInfo.imageUrl)}
+                    >
+                      {copiedKey === 'imgUrl' ? <Check size={14} /> : <Copy size={14} />}
+                      Copy URL
+                    </button>
+                  </div>
+                  <div className="code-box">{widgetInfo.imageUrl}</div>
+                </div>
+
+                <div>
+                  <div className="row-between" style={{ marginBottom: 6 }}>
+                    <span className="section-label">Widget JSON Endpoint</span>
+                    <button
+                      className="btn-secondary"
+                      onClick={() => copyText('jsonUrl', widgetInfo.jsonUrl)}
+                    >
+                      {copiedKey === 'jsonUrl' ? <Check size={14} /> : <Copy size={14} />}
+                      Copy JSON
+                    </button>
+                  </div>
+                  <div className="code-box">{widgetInfo.jsonUrl}</div>
+                </div>
+              </div>
+            )}
+          </>
+        )}
+      </main>
+
+      <nav className="bottom-nav">
+        <button
+          className={`nav-item ${tab === 'studio' ? 'active' : ''}`}
+          onClick={() => setTab('studio')}
+        >
+          <Camera size={22} />
+          <span>Studio</span>
+        </button>
+        <button
+          className={`nav-item ${tab === 'feed' ? 'active' : ''}`}
+          onClick={() => setTab('feed')}
+        >
+          <Heart size={22} />
+          <span>Feed ({moments.length})</span>
+        </button>
+        <button
+          className={`nav-item ${tab === 'friends' ? 'active' : ''}`}
+          onClick={() => setTab('friends')}
+        >
+          <Users size={22} />
+          <span>Widget</span>
+        </button>
+      </nav>
+    </div>
+  );
+}

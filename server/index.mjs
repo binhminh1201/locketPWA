@@ -1,0 +1,843 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import cors from 'cors';
+import express from 'express';
+import multer from 'multer';
+import { v4 as uuidv4 } from 'uuid';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const ROOT_DIR = path.resolve(__dirname, '..');
+const DATA_DIR = path.join(ROOT_DIR, 'data');
+const UPLOAD_DIR = path.join(DATA_DIR, 'uploads');
+const DB_PATH = path.join(DATA_DIR, 'db.json');
+const DIST_DIR = path.join(ROOT_DIR, 'dist');
+
+// Cloud configuration (Free tier: Supabase + Cloudinary)
+const SUPABASE_URL = (process.env.SUPABASE_URL || '')
+  .trim()
+  .replace(/\/rest\/v1\/?$/i, '')
+  .replace(/\/+$/, '');
+const SUPABASE_KEY = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
+const USE_SUPABASE = Boolean(SUPABASE_URL && SUPABASE_KEY);
+
+const CLOUDINARY_CLOUD = process.env.CLOUDINARY_CLOUD_NAME || '';
+const CLOUDINARY_KEY = process.env.CLOUDINARY_API_KEY || '';
+const CLOUDINARY_SECRET = process.env.CLOUDINARY_API_SECRET || '';
+const USE_CLOUDINARY = Boolean(CLOUDINARY_CLOUD && CLOUDINARY_KEY && CLOUDINARY_SECRET);
+
+if (!USE_CLOUDINARY) {
+  fs.mkdirSync(UPLOAD_DIR, { recursive: true });
+}
+
+// ============================================================================
+// Password & Helpers
+// ============================================================================
+function hashPassword(password, salt = crypto.randomBytes(16).toString('hex')) {
+  const derived = crypto.scryptSync(password, salt, 64).toString('hex');
+  return `${salt}:${derived}`;
+}
+
+function verifyPassword(password, stored) {
+  const [salt, key] = String(stored || '').split(':');
+  if (!salt || !key) return false;
+  const derived = crypto.scryptSync(password, salt, 64);
+  const keyBuf = Buffer.from(key, 'hex');
+  if (derived.length !== keyBuf.length) return false;
+  return crypto.timingSafeEqual(derived, keyBuf);
+}
+
+function sanitizeUser(u) {
+  return {
+    id: u.id,
+    username: u.username,
+    displayName: u.displayName,
+    avatarEmoji: u.avatarEmoji || '👑',
+    goldBadge: true,
+    inviteCode: u.inviteCode,
+    widgetToken: u.widgetToken,
+    friends: u.friends || [],
+    createdAt: u.createdAt,
+  };
+}
+
+function getBaseUrl(req) {
+  const proto = req.headers['x-forwarded-proto'] || req.protocol || 'http';
+  const host = req.headers['x-forwarded-host'] || req.get('host');
+  return `${proto}://${host}`;
+}
+
+function toAbsoluteMediaUrl(req, mediaUrl) {
+  if (/^https?:\/\//i.test(mediaUrl)) return mediaUrl;
+  return `${getBaseUrl(req)}${mediaUrl}`;
+}
+
+// ============================================================================
+// Database Layer (Supabase Postgres REST when configured, else local db.json)
+// ============================================================================
+function loadLocalDb() {
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+  if (!fs.existsSync(DB_PATH)) {
+    const init = { users: [], sessions: {}, moments: [] };
+    saveLocalDb(init);
+    return init;
+  }
+  try {
+    return JSON.parse(fs.readFileSync(DB_PATH, 'utf8'));
+  } catch {
+    return { users: [], sessions: {}, moments: [] };
+  }
+}
+
+function saveLocalDb(data) {
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+  const tmp = `${DB_PATH}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(data, null, 2), 'utf8');
+  fs.renameSync(tmp, DB_PATH);
+}
+
+let localDb = USE_SUPABASE ? null : loadLocalDb();
+
+async function sbFetch(table, query = '', options = {}) {
+  const url = `${SUPABASE_URL}/rest/v1/${table}${query}`;
+  const authHeaders = SUPABASE_KEY.startsWith('eyJ')
+    ? { apikey: SUPABASE_KEY, Authorization: `Bearer ${SUPABASE_KEY}` }
+    : { apikey: SUPABASE_KEY };
+  const res = await fetch(url, {
+    ...options,
+    headers: {
+      ...authHeaders,
+      'Content-Type': 'application/json',
+      Prefer: options.prefer || 'return=representation',
+      ...(options.headers || {}),
+    },
+  });
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    throw new Error(`Supabase ${table} error (${res.status}): ${errText}`);
+  }
+  const text = await res.text();
+  return text ? JSON.parse(text) : null;
+}
+
+function mapUserFromSb(r) {
+  if (!r) return null;
+  return {
+    id: r.id,
+    username: r.username,
+    displayName: r.display_name,
+    avatarEmoji: r.avatar_emoji || '👑',
+    passwordHash: r.password_hash,
+    inviteCode: r.invite_code,
+    widgetToken: r.widget_token,
+    friends: Array.isArray(r.friends) ? r.friends : [],
+    createdAt: r.created_at,
+  };
+}
+
+function mapMomentFromSb(r) {
+  if (!r) return null;
+  return {
+    id: r.id,
+    authorId: r.author_id,
+    mediaType: r.media_type,
+    mediaUrl: r.media_url,
+    storageId: r.storage_id || '',
+    caption: r.caption || '',
+    captionStyle: r.caption_style || 'gold',
+    badgeType: r.badge_type || 'none',
+    badgeText: r.badge_text || '',
+    filter: r.filter || 'none',
+    recipients: Array.isArray(r.recipients) ? r.recipients : ['all'],
+    reactions: Array.isArray(r.reactions) ? r.reactions : [],
+    createdAt: r.created_at,
+  };
+}
+
+const store = {
+  async getStats() {
+    if (!USE_SUPABASE) {
+      return { users: localDb.users.length, moments: localDb.moments.length };
+    }
+    const [u, m] = await Promise.all([
+      sbFetch('locket_users', '?select=id'),
+      sbFetch('locket_moments', '?select=id'),
+    ]);
+    return { users: u.length, moments: m.length };
+  },
+
+  async findUserById(id) {
+    if (!USE_SUPABASE) return localDb.users.find((u) => u.id === id) || null;
+    const rows = await sbFetch('locket_users', `?id=eq.${encodeURIComponent(id)}&limit=1`);
+    return mapUserFromSb(rows[0]);
+  },
+
+  async findUserByUsername(username) {
+    const clean = username.toLowerCase();
+    if (!USE_SUPABASE) return localDb.users.find((u) => u.username === clean) || null;
+    const rows = await sbFetch('locket_users', `?username=eq.${encodeURIComponent(clean)}&limit=1`);
+    return mapUserFromSb(rows[0]);
+  },
+
+  async findUserByWidgetToken(token) {
+    if (!USE_SUPABASE) return localDb.users.find((u) => u.widgetToken === token) || null;
+    const rows = await sbFetch(
+      'locket_users',
+      `?widget_token=eq.${encodeURIComponent(token)}&limit=1`
+    );
+    return mapUserFromSb(rows[0]);
+  },
+
+  async findUserByUsernameOrInvite(query) {
+    const lower = query.toLowerCase();
+    const upper = query.toUpperCase();
+    if (!USE_SUPABASE) {
+      return (
+        localDb.users.find(
+          (u) => u.username.toLowerCase() === lower || u.inviteCode.toUpperCase() === upper
+        ) || null
+      );
+    }
+    const byName = await sbFetch(
+      'locket_users',
+      `?username=eq.${encodeURIComponent(lower)}&limit=1`
+    );
+    if (byName[0]) return mapUserFromSb(byName[0]);
+    const byCode = await sbFetch(
+      'locket_users',
+      `?invite_code=eq.${encodeURIComponent(upper)}&limit=1`
+    );
+    return mapUserFromSb(byCode[0]);
+  },
+
+  async getUsersByIds(ids) {
+    const unique = [...new Set(ids.filter(Boolean))];
+    if (unique.length === 0) return [];
+    if (!USE_SUPABASE) {
+      const set = new Set(unique);
+      return localDb.users.filter((u) => set.has(u.id));
+    }
+    const inList = unique.map((id) => encodeURIComponent(id)).join(',');
+    const rows = await sbFetch('locket_users', `?id=in.(${inList})`);
+    return rows.map(mapUserFromSb);
+  },
+
+  async createUser(user) {
+    if (!USE_SUPABASE) {
+      localDb.users.push(user);
+      saveLocalDb(localDb);
+      return user;
+    }
+    const [row] = await sbFetch('locket_users', '', {
+      method: 'POST',
+      body: JSON.stringify({
+        id: user.id,
+        username: user.username,
+        display_name: user.displayName,
+        avatar_emoji: user.avatarEmoji,
+        password_hash: user.passwordHash,
+        invite_code: user.inviteCode,
+        widget_token: user.widgetToken,
+        friends: user.friends,
+        created_at: user.createdAt,
+      }),
+    });
+    return mapUserFromSb(row);
+  },
+
+  async updateUser(id, patch) {
+    if (!USE_SUPABASE) {
+      const u = localDb.users.find((x) => x.id === id);
+      if (!u) return null;
+      Object.assign(u, patch);
+      saveLocalDb(localDb);
+      return u;
+    }
+    const body = {};
+    if (patch.displayName !== undefined) body.display_name = patch.displayName;
+    if (patch.avatarEmoji !== undefined) body.avatar_emoji = patch.avatarEmoji;
+    if (patch.widgetToken !== undefined) body.widget_token = patch.widgetToken;
+    if (patch.friends !== undefined) body.friends = patch.friends;
+    const [row] = await sbFetch('locket_users', `?id=eq.${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    });
+    return mapUserFromSb(row);
+  },
+
+  async createSession(token, userId) {
+    if (!USE_SUPABASE) {
+      localDb.sessions[token] = userId;
+      saveLocalDb(localDb);
+      return;
+    }
+    await sbFetch('locket_sessions', '', {
+      method: 'POST',
+      body: JSON.stringify({ token, user_id: userId }),
+    });
+  },
+
+  async getSessionUserId(token) {
+    if (!USE_SUPABASE) return localDb.sessions[token] || null;
+    const rows = await sbFetch(
+      'locket_sessions',
+      `?token=eq.${encodeURIComponent(token)}&select=user_id&limit=1`
+    );
+    return rows[0]?.user_id || null;
+  },
+
+  async deleteSession(token) {
+    if (!USE_SUPABASE) {
+      delete localDb.sessions[token];
+      saveLocalDb(localDb);
+      return;
+    }
+    await sbFetch('locket_sessions', `?token=eq.${encodeURIComponent(token)}`, {
+      method: 'DELETE',
+      prefer: 'return=minimal',
+    });
+  },
+
+  async listVisibleMoments(user, authorIdFilter = '') {
+    const allowedAuthors = [user.id, ...(user.friends || [])];
+    let list;
+    if (!USE_SUPABASE) {
+      const set = new Set(allowedAuthors);
+      list = localDb.moments
+        .filter((m) => set.has(m.authorId))
+        .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+    } else {
+      const inList = allowedAuthors.map((id) => encodeURIComponent(id)).join(',');
+      const rows = await sbFetch(
+        'locket_moments',
+        `?author_id=in.(${inList})&order=created_at.desc&limit=150`
+      );
+      list = rows.map(mapMomentFromSb);
+    }
+
+    return list.filter((m) => {
+      if (authorIdFilter && authorIdFilter !== 'all' && m.authorId !== authorIdFilter) {
+        return false;
+      }
+      if (m.authorId === user.id) return true;
+      if (!m.recipients || m.recipients.length === 0 || m.recipients.includes('all')) return true;
+      return m.recipients.includes(user.id);
+    });
+  },
+
+  async createMoment(moment) {
+    if (!USE_SUPABASE) {
+      localDb.moments.unshift(moment);
+      saveLocalDb(localDb);
+      return moment;
+    }
+    const [row] = await sbFetch('locket_moments', '', {
+      method: 'POST',
+      body: JSON.stringify({
+        id: moment.id,
+        author_id: moment.authorId,
+        media_type: moment.mediaType,
+        media_url: moment.mediaUrl,
+        storage_id: moment.storageId || '',
+        caption: moment.caption,
+        caption_style: moment.captionStyle,
+        badge_type: moment.badgeType,
+        badge_text: moment.badgeText,
+        filter: moment.filter,
+        recipients: moment.recipients,
+        reactions: moment.reactions,
+        created_at: moment.createdAt,
+      }),
+    });
+    return mapMomentFromSb(row);
+  },
+
+  async findMomentById(id) {
+    if (!USE_SUPABASE) return localDb.moments.find((m) => m.id === id) || null;
+    const rows = await sbFetch('locket_moments', `?id=eq.${encodeURIComponent(id)}&limit=1`);
+    return mapMomentFromSb(rows[0]);
+  },
+
+  async updateMomentReactions(id, reactions) {
+    if (!USE_SUPABASE) {
+      const m = localDb.moments.find((x) => x.id === id);
+      if (!m) return null;
+      m.reactions = reactions;
+      saveLocalDb(localDb);
+      return m;
+    }
+    const [row] = await sbFetch('locket_moments', `?id=eq.${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ reactions }),
+    });
+    return mapMomentFromSb(row);
+  },
+
+  async deleteMoment(id) {
+    if (!USE_SUPABASE) {
+      const idx = localDb.moments.findIndex((m) => m.id === id);
+      if (idx === -1) return;
+      localDb.moments.splice(idx, 1);
+      saveLocalDb(localDb);
+      return;
+    }
+    await sbFetch('locket_moments', `?id=eq.${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+      prefer: 'return=minimal',
+    });
+  },
+};
+
+// ============================================================================
+// Media Storage (Cloudinary Signed Upload when configured, else local disk)
+// ============================================================================
+function signCloudinary(params) {
+  const sorted = Object.keys(params)
+    .sort()
+    .map((k) => `${k}=${params[k]}`)
+    .join('&');
+  return crypto
+    .createHash('sha1')
+    .update(`${sorted}${CLOUDINARY_SECRET}`)
+    .digest('hex');
+}
+
+async function saveMediaFile(file) {
+  const isVideo = file.mimetype.startsWith('video/');
+  if (USE_CLOUDINARY) {
+    const timestamp = Math.floor(Date.now() / 1000);
+    const folder = 'locket-gold';
+    const signature = signCloudinary({ folder, timestamp });
+    const resourceType = isVideo ? 'video' : 'image';
+
+    const form = new FormData();
+    const blob = new Blob([file.buffer], { type: file.mimetype });
+    form.append('file', blob, file.originalname || (isVideo ? 'clip.mp4' : 'photo.jpg'));
+    form.append('api_key', CLOUDINARY_KEY);
+    form.append('timestamp', String(timestamp));
+    form.append('folder', folder);
+    form.append('signature', signature);
+
+    const res = await fetch(
+      `https://api.cloudinary.com/v1_1/${CLOUDINARY_CLOUD}/${resourceType}/upload`,
+      { method: 'POST', body: form }
+    );
+    const data = await res.json();
+    if (!res.ok || !data.secure_url) {
+      throw new Error(data.error?.message || 'Cloudinary upload failed');
+    }
+    return {
+      mediaType: isVideo ? 'video' : 'image',
+      mediaUrl: data.secure_url,
+      storageId: data.public_id,
+    };
+  }
+
+  // Local disk fallback
+  const ext = path.extname(file.originalname || '').toLowerCase() || (isVideo ? '.mp4' : '.jpg');
+  const safeExt = ['.jpg', '.jpeg', '.png', '.webp', '.gif', '.mp4', '.mov', '.webm'].includes(ext)
+    ? ext
+    : isVideo
+      ? '.mp4'
+      : '.jpg';
+  const filename = `${Date.now()}_${uuidv4().slice(0, 8)}${safeExt}`;
+  fs.mkdirSync(UPLOAD_DIR, { recursive: true });
+  fs.writeFileSync(path.join(UPLOAD_DIR, filename), file.buffer);
+  return {
+    mediaType: isVideo ? 'video' : 'image',
+    mediaUrl: `/uploads/${filename}`,
+    storageId: filename,
+  };
+}
+
+async function deleteMediaFile(moment) {
+  if (!moment.storageId) return;
+  if (USE_CLOUDINARY && !moment.mediaUrl.startsWith('/uploads/')) {
+    const timestamp = Math.floor(Date.now() / 1000);
+    const signature = signCloudinary({ public_id: moment.storageId, timestamp });
+    const resourceType = moment.mediaType === 'video' ? 'video' : 'image';
+    const form = new FormData();
+    form.append('public_id', moment.storageId);
+    form.append('api_key', CLOUDINARY_KEY);
+    form.append('timestamp', String(timestamp));
+    form.append('signature', signature);
+    await fetch(
+      `https://api.cloudinary.com/v1_1/${CLOUDINARY_CLOUD}/${resourceType}/destroy`,
+      { method: 'POST', body: form }
+    ).catch(() => {});
+    return;
+  }
+
+  const filePath = path.join(UPLOAD_DIR, moment.storageId);
+  if (fs.existsSync(filePath)) {
+    try {
+      fs.unlinkSync(filePath);
+    } catch {
+      // ignore
+    }
+  }
+}
+
+// ============================================================================
+// Express App
+// ============================================================================
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 25 * 1024 * 1024 },
+  fileFilter: (_req, file, cb) => {
+    if (file.mimetype.startsWith('image/') || file.mimetype.startsWith('video/')) {
+      cb(null, true);
+    } else {
+      cb(new Error('Chỉ hỗ trợ ảnh hoặc video.'));
+    }
+  },
+});
+
+const app = express();
+app.use(cors());
+app.use(express.json({ limit: '2mb' }));
+if (!USE_CLOUDINARY) {
+  app.use('/uploads', express.static(UPLOAD_DIR, { maxAge: '30d' }));
+}
+
+const asyncHandler = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
+
+const authMiddleware = asyncHandler(async (req, res, next) => {
+  const header = req.headers.authorization || '';
+  const token = header.startsWith('Bearer ') ? header.slice(7).trim() : '';
+  const userId = token ? await store.getSessionUserId(token) : null;
+  if (!userId) return res.status(401).json({ error: 'Chưa đăng nhập.' });
+  const user = await store.findUserById(userId);
+  if (!user) return res.status(401).json({ error: 'Phiên không hợp lệ.' });
+  req.user = user;
+  req.sessionToken = token;
+  next();
+});
+
+app.get(
+  '/api/health',
+  asyncHandler(async (_req, res) => {
+    const stats = await store.getStats();
+    res.json({
+      ok: true,
+      db: USE_SUPABASE ? 'supabase' : 'local',
+      media: USE_CLOUDINARY ? 'cloudinary' : 'local',
+      ...stats,
+    });
+  })
+);
+
+app.post(
+  '/api/auth/register',
+  asyncHandler(async (req, res) => {
+    const username = String(req.body.username || '')
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9_.-]/g, '');
+    const displayName = String(req.body.displayName || username).trim();
+    const password = String(req.body.password || '');
+    const avatarEmoji = String(req.body.avatarEmoji || '👑').slice(0, 4);
+
+    if (username.length < 2) {
+      return res.status(400).json({ error: 'Username tối thiểu 2 ký tự (a-z, 0-9, _).' });
+    }
+    if (password.length < 3) {
+      return res.status(400).json({ error: 'Mật khẩu tối thiểu 3 ký tự.' });
+    }
+    if (await store.findUserByUsername(username)) {
+      return res.status(409).json({ error: 'Username đã tồn tại.' });
+    }
+
+    const user = await store.createUser({
+      id: uuidv4(),
+      username,
+      displayName: displayName || username,
+      avatarEmoji,
+      passwordHash: hashPassword(password),
+      inviteCode: crypto.randomBytes(3).toString('hex').toUpperCase(),
+      widgetToken: crypto.randomBytes(18).toString('hex'),
+      friends: [],
+      createdAt: new Date().toISOString(),
+    });
+
+    const token = crypto.randomBytes(24).toString('hex');
+    await store.createSession(token, user.id);
+    res.status(201).json({ token, user: sanitizeUser(user) });
+  })
+);
+
+app.post(
+  '/api/auth/login',
+  asyncHandler(async (req, res) => {
+    const username = String(req.body.username || '').trim().toLowerCase();
+    const password = String(req.body.password || '');
+    const user = await store.findUserByUsername(username);
+    if (!user || !verifyPassword(password, user.passwordHash)) {
+      return res.status(401).json({ error: 'Sai username hoặc mật khẩu.' });
+    }
+    const token = crypto.randomBytes(24).toString('hex');
+    await store.createSession(token, user.id);
+    res.json({ token, user: sanitizeUser(user) });
+  })
+);
+
+app.post(
+  '/api/auth/logout',
+  authMiddleware,
+  asyncHandler(async (req, res) => {
+    await store.deleteSession(req.sessionToken);
+    res.json({ ok: true });
+  })
+);
+
+app.get(
+  '/api/me',
+  authMiddleware,
+  asyncHandler(async (req, res) => {
+    const baseUrl = getBaseUrl(req);
+    const friendList = await store.getUsersByIds(req.user.friends || []);
+    res.json({
+      user: sanitizeUser(req.user),
+      friends: friendList.map((f) => ({
+        id: f.id,
+        username: f.username,
+        displayName: f.displayName,
+        avatarEmoji: f.avatarEmoji || '✨',
+      })),
+      widget: {
+        jsonUrl: `${baseUrl}/api/widget/latest?token=${req.user.widgetToken}`,
+        imageUrl: `${baseUrl}/api/widget/latest.jpg?token=${req.user.widgetToken}`,
+        appUrl: baseUrl,
+      },
+    });
+  })
+);
+
+app.post(
+  '/api/me/profile',
+  authMiddleware,
+  asyncHandler(async (req, res) => {
+    const patch = {};
+    if (req.body.displayName) patch.displayName = String(req.body.displayName).trim().slice(0, 32);
+    if (req.body.avatarEmoji) patch.avatarEmoji = String(req.body.avatarEmoji).trim().slice(0, 4);
+    if (req.body.rotateWidgetToken) patch.widgetToken = crypto.randomBytes(18).toString('hex');
+    const updated = await store.updateUser(req.user.id, patch);
+    res.json({ user: sanitizeUser(updated) });
+  })
+);
+
+app.post(
+  '/api/friends/add',
+  authMiddleware,
+  asyncHandler(async (req, res) => {
+    const query = String(req.body.query || '').trim();
+    if (!query) return res.status(400).json({ error: 'Nhập username hoặc mã mời.' });
+
+    const target = await store.findUserByUsernameOrInvite(query);
+    if (!target) return res.status(404).json({ error: 'Không tìm thấy người dùng này.' });
+    if (target.id === req.user.id) {
+      return res.status(400).json({ error: 'Không thể tự kết bạn với chính mình.' });
+    }
+
+    const myFriends = [...new Set([...(req.user.friends || []), target.id])];
+    const theirFriends = [...new Set([...(target.friends || []), req.user.id])];
+    await Promise.all([
+      store.updateUser(req.user.id, { friends: myFriends }),
+      store.updateUser(target.id, { friends: theirFriends }),
+    ]);
+
+    res.json({
+      ok: true,
+      friend: {
+        id: target.id,
+        username: target.username,
+        displayName: target.displayName,
+        avatarEmoji: target.avatarEmoji || '✨',
+      },
+    });
+  })
+);
+
+app.get(
+  '/api/moments',
+  authMiddleware,
+  asyncHandler(async (req, res) => {
+    const authorId = req.query.authorId ? String(req.query.authorId) : 'all';
+    const list = await store.listVisibleMoments(req.user, authorId);
+    const authors = await store.getUsersByIds(list.map((m) => m.authorId));
+    const authorMap = new Map(authors.map((a) => [a.id, a]));
+
+    const enriched = list.map((m) => {
+      const author = authorMap.get(m.authorId);
+      return {
+        ...m,
+        authorName: author?.displayName || 'Unknown',
+        authorUsername: author?.username || 'unknown',
+        authorAvatar: author?.avatarEmoji || '✨',
+        isOwner: m.authorId === req.user.id,
+      };
+    });
+    res.json({ moments: enriched });
+  })
+);
+
+app.post(
+  '/api/moments',
+  authMiddleware,
+  upload.single('media'),
+  asyncHandler(async (req, res) => {
+    if (!req.file) return res.status(400).json({ error: 'Chưa có file ảnh/video.' });
+
+    let recipients = ['all'];
+    if (req.body.recipients) {
+      try {
+        const parsed = JSON.parse(req.body.recipients);
+        if (Array.isArray(parsed) && parsed.length > 0) recipients = parsed;
+      } catch {
+        recipients = ['all'];
+      }
+    }
+
+    const saved = await saveMediaFile(req.file);
+    const moment = await store.createMoment({
+      id: uuidv4(),
+      authorId: req.user.id,
+      mediaType: saved.mediaType,
+      mediaUrl: saved.mediaUrl,
+      storageId: saved.storageId,
+      caption: String(req.body.caption || '').trim().slice(0, 120),
+      captionStyle: String(req.body.captionStyle || 'gold'),
+      badgeType: String(req.body.badgeType || 'none'),
+      badgeText: String(req.body.badgeText || '').trim().slice(0, 48),
+      filter: String(req.body.filter || 'none'),
+      recipients,
+      reactions: [],
+      createdAt: new Date().toISOString(),
+    });
+
+    res.status(201).json({
+      moment: {
+        ...moment,
+        authorName: req.user.displayName,
+        authorUsername: req.user.username,
+        authorAvatar: req.user.avatarEmoji || '✨',
+        isOwner: true,
+      },
+    });
+  })
+);
+
+app.post(
+  '/api/moments/:id/react',
+  authMiddleware,
+  asyncHandler(async (req, res) => {
+    const emoji = String(req.body.emoji || '❤️').trim().slice(0, 4);
+    const moment = await store.findMomentById(req.params.id);
+    if (!moment) return res.status(404).json({ error: 'Không tìm thấy ảnh.' });
+
+    const nextReactions = [
+      ...(moment.reactions || []),
+      {
+        userId: req.user.id,
+        userName: req.user.displayName,
+        emoji,
+        createdAt: new Date().toISOString(),
+      },
+    ].slice(-50);
+
+    await store.updateMomentReactions(moment.id, nextReactions);
+    res.json({ ok: true, reactions: nextReactions });
+  })
+);
+
+app.delete(
+  '/api/moments/:id',
+  authMiddleware,
+  asyncHandler(async (req, res) => {
+    const moment = await store.findMomentById(req.params.id);
+    if (!moment) return res.status(404).json({ error: 'Không tìm thấy ảnh.' });
+    if (moment.authorId !== req.user.id) {
+      return res.status(403).json({ error: 'Chỉ xóa được bài của chính mình.' });
+    }
+    await store.deleteMoment(moment.id);
+    await deleteMediaFile(moment);
+    res.json({ ok: true });
+  })
+);
+
+app.get(
+  '/api/widget/latest',
+  asyncHandler(async (req, res) => {
+    const token = String(req.query.token || '').trim();
+    const user = await store.findUserByWidgetToken(token);
+    if (!user) return res.status(401).json({ error: 'Invalid widget token' });
+
+    const visible = await store.listVisibleMoments(user);
+    const latest = visible.find((m) => m.mediaType === 'image') || visible[0];
+    const baseUrl = getBaseUrl(req);
+
+    res.setHeader('Cache-Control', 'no-store');
+    if (!latest) {
+      return res.json({ empty: true, appUrl: baseUrl, message: 'Chưa có khoảnh khắc nào' });
+    }
+
+    const author = await store.findUserById(latest.authorId);
+    res.json({
+      empty: false,
+      id: latest.id,
+      mediaType: latest.mediaType,
+      imageUrl: toAbsoluteMediaUrl(req, latest.mediaUrl),
+      caption: latest.caption,
+      captionStyle: latest.captionStyle,
+      badgeText: latest.badgeText,
+      authorName: author?.displayName || 'Friend',
+      authorAvatar: author?.avatarEmoji || '✨',
+      createdAt: latest.createdAt,
+      appUrl: baseUrl,
+    });
+  })
+);
+
+app.get(
+  '/api/widget/latest.jpg',
+  asyncHandler(async (req, res) => {
+    const token = String(req.query.token || '').trim();
+    const user = await store.findUserByWidgetToken(token);
+    if (!user) return res.status(401).send('Invalid widget token');
+
+    const visible = await store.listVisibleMoments(user);
+    const latestImg = visible.find((m) => m.mediaType === 'image');
+    if (!latestImg) return res.status(404).send('No image yet');
+
+    res.setHeader('Cache-Control', 'no-store');
+    if (/^https?:\/\//i.test(latestImg.mediaUrl)) {
+      return res.redirect(302, latestImg.mediaUrl);
+    }
+
+    const filePath = path.join(UPLOAD_DIR, latestImg.storageId);
+    if (!fs.existsSync(filePath)) return res.status(404).send('File missing');
+    res.sendFile(filePath);
+  })
+);
+
+// Error handler
+app.use((err, _req, res, _next) => {
+  console.error('[locket-gold] error:', err.message);
+  res.status(500).json({ error: err.message || 'Internal Server Error' });
+});
+
+if (fs.existsSync(DIST_DIR)) {
+  app.use(express.static(DIST_DIR));
+  app.get('*', (_req, res) => {
+    res.sendFile(path.join(DIST_DIR, 'index.html'));
+  });
+}
+
+const PORT = Number(process.env.PORT || 3001);
+app.listen(PORT, '0.0.0.0', () => {
+  console.log(
+    `[locket-gold] listening on http://0.0.0.0:${PORT} (db=${USE_SUPABASE ? 'supabase' : 'local'}, media=${USE_CLOUDINARY ? 'cloudinary' : 'local'})`
+  );
+});
