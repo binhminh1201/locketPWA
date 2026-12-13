@@ -405,6 +405,41 @@ body,
   transform: scale(0.86);
 }
 
+.shutter-btn.recording {
+  background: linear-gradient(135deg, #ff5c5c, #ff2d55);
+  box-shadow: 0 0 0 6px rgba(255, 59, 48, 0.28);
+}
+
+.shutter-btn.recording .shutter-inner {
+  background: #ff3b30;
+  transform: scale(0.68);
+  border-radius: 14px;
+}
+
+.rec-pill {
+  position: absolute;
+  top: 16px;
+  right: 16px;
+  padding: 5px 11px;
+  border-radius: 999px;
+  background: rgba(0, 0, 0, 0.65);
+  color: #ffffff;
+  font-size: 12px;
+  font-weight: 800;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  backdrop-filter: blur(10px);
+}
+
+.rec-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  background: #ff3b30;
+  animation: shimmer 0.8s ease-in-out infinite alternate;
+}
+
 .action-circle {
   width: 54px;
   height: 54px;

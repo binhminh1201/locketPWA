@@ -282,6 +282,11 @@ export default function App() {
   const videoRef = useRef(null);
   const streamRef = useRef(null);
   const fileInputRef = useRef(null);
+  const nativeCameraInputRef = useRef(null);
+  const mediaRecorderRef = useRef(null);
+  const recordedChunksRef = useRef([]);
+  const holdTimerRef = useRef(null);
+  const isHoldingRecordRef = useRef(false);
   const previewImgRef = useRef(null);
   const previewVideoRef = useRef(null);
   const frameBoxRef = useRef(null);
@@ -291,6 +296,9 @@ export default function App() {
   const [liveZoom, setLiveZoom] = useState(1);
   const [shutterFlash, setShutterFlash] = useState(false);
   const [cameraError, setCameraError] = useState('');
+  const [cameraReady, setCameraReady] = useState(false);
+  const [isRecording, setIsRecording] = useState(false);
+  const [recordSec, setRecordSec] = useState(0);
   const [draft, setDraft] = useState(null); // { type: 'image'|'video', url, file? }
   const [studioTab, setStudioTab] = useState('caption'); // 'caption' | 'frame' | 'color'
 
@@ -436,33 +444,90 @@ export default function App() {
       stopCamera();
       return;
     }
-    startCamera(facingMode);
-    return () => stopCamera();
+    let cancelled = false;
+    startCamera(facingMode, () => cancelled);
+    return () => {
+      cancelled = true;
+      stopCamera();
+    };
   }, [me, view, draft, facingMode, recapOpen]);
 
+  // Recording duration counter (auto-stop at 15s)
+  useEffect(() => {
+    if (!isRecording) {
+      setRecordSec(0);
+      return;
+    }
+    const t = window.setInterval(() => {
+      setRecordSec((s) => {
+        if (s + 0.1 >= 15) {
+          stopLiveVideoRecording();
+          return 15;
+        }
+        return +(s + 0.1).toFixed(1);
+      });
+    }, 100);
+    return () => window.clearInterval(t);
+  }, [isRecording]);
+
   function stopCamera() {
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+      try {
+        mediaRecorderRef.current.stop();
+      } catch {
+        // ignore
+      }
+    }
     if (streamRef.current) {
       streamRef.current.getTracks().forEach((t) => t.stop());
       streamRef.current = null;
     }
+    setCameraReady(false);
+    setIsRecording(false);
   }
 
-  async function startCamera(facing) {
+  async function startCamera(facing, isCancelled = () => false) {
     stopCamera();
     setCameraError('');
+    setCameraReady(false);
     if (!navigator.mediaDevices?.getUserMedia) {
-      setCameraError('Cần HTTPS để bật Camera. Bấm nút Thư viện bên trái để chọn ảnh/video.');
+      setCameraError('Trình duyệt chặn camera trực tiếp.');
       return;
     }
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: facing, width: { ideal: 1080 }, height: { ideal: 1080 } },
-        audio: false,
-      });
-      streamRef.current = stream;
-      if (videoRef.current) videoRef.current.srcObject = stream;
-    } catch {
-      setCameraError('Chưa cấp quyền camera — bấm nút Thư viện để chọn ảnh/video từ máy.');
+    const constraintsList = [
+      { video: { facingMode: { ideal: facing }, width: { ideal: 1080 }, height: { ideal: 1080 } }, audio: false },
+      { video: { facingMode: facing }, audio: false },
+      { video: true, audio: false },
+    ];
+    let stream = null;
+    for (const c of constraintsList) {
+      try {
+        stream = await navigator.mediaDevices.getUserMedia(c);
+        break;
+      } catch {
+        // try next fallback constraint
+      }
+    }
+    if (!stream) {
+      if (!isCancelled()) setCameraError('Chưa cấp quyền camera.');
+      return;
+    }
+    if (isCancelled()) {
+      stream.getTracks().forEach((t) => t.stop());
+      return;
+    }
+    streamRef.current = stream;
+    const v = videoRef.current;
+    if (v) {
+      v.setAttribute('playsinline', 'true');
+      v.muted = true;
+      v.srcObject = stream;
+      try {
+        await v.play();
+        if (!isCancelled()) setCameraReady(true);
+      } catch {
+        // iOS may require tap gesture to start playback
+      }
     }
   }
 
@@ -841,7 +906,11 @@ export default function App() {
   function handleCapturePhoto() {
     const video = videoRef.current;
     if (!video || !video.videoWidth) {
-      fileInputRef.current?.click();
+      if (cameraError || !navigator.mediaDevices?.getUserMedia) {
+        nativeCameraInputRef.current?.click();
+      } else {
+        startCamera(facingMode);
+      }
       return;
     }
     setShutterFlash(true);
@@ -858,11 +927,91 @@ export default function App() {
       ctx.scale(-1, 1);
     }
     ctx.drawImage(video, sx, sy, side, side, 0, 0, 1020, 1020);
-    setDraft({ type: 'image', url: canvas.toDataURL('image/webp', 0.92), fromCamera: true });
+    setDraft({ type: 'image', url: canvas.toDataURL('image/jpeg', 0.94), fromCamera: true });
     setZoom(1);
     setPanX(0);
     setPanY(0);
     setFitMode('fill');
+  }
+
+  function startLiveVideoRecording() {
+    const stream = streamRef.current;
+    if (!stream || typeof MediaRecorder === 'undefined') return;
+    try {
+      const mimeType = MediaRecorder.isTypeSupported('video/mp4')
+        ? 'video/mp4'
+        : MediaRecorder.isTypeSupported('video/webm;codecs=vp8')
+          ? 'video/webm;codecs=vp8'
+          : '';
+      const recorder = mimeType
+        ? new MediaRecorder(stream, { mimeType })
+        : new MediaRecorder(stream);
+      recordedChunksRef.current = [];
+      recorder.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) recordedChunksRef.current.push(ev.data);
+      };
+      recorder.onstop = () => {
+        const chunks = recordedChunksRef.current;
+        recordedChunksRef.current = [];
+        setIsRecording(false);
+        if (!chunks.length) return;
+        const type = recorder.mimeType || 'video/mp4';
+        const ext = type.includes('webm') ? 'webm' : 'mp4';
+        const blob = new Blob(chunks, { type });
+        const file = new File([blob], `locket_rec_${Date.now()}.${ext}`, { type });
+        const url = URL.createObjectURL(blob);
+        setDraft({ type: 'video', url, file, fromCamera: true });
+        setZoom(1);
+        setPanX(0);
+        setPanY(0);
+        setFitMode('fill');
+        setStudioTab('caption');
+      };
+      mediaRecorderRef.current = recorder;
+      recorder.start(250);
+      setIsRecording(true);
+    } catch {
+      setIsRecording(false);
+    }
+  }
+
+  function stopLiveVideoRecording() {
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+      try {
+        mediaRecorderRef.current.stop();
+      } catch {
+        setIsRecording(false);
+      }
+    }
+  }
+
+  function handleShutterPointerDown(e) {
+    e.preventDefault();
+    isHoldingRecordRef.current = false;
+    if (!streamRef.current || !videoRef.current?.videoWidth) return;
+    window.clearTimeout(holdTimerRef.current);
+    holdTimerRef.current = window.setTimeout(() => {
+      isHoldingRecordRef.current = true;
+      startLiveVideoRecording();
+    }, 360);
+  }
+
+  function handleShutterPointerUp() {
+    window.clearTimeout(holdTimerRef.current);
+    if (isHoldingRecordRef.current) {
+      isHoldingRecordRef.current = false;
+      stopLiveVideoRecording();
+      return;
+    }
+    handleCapturePhoto();
+  }
+
+  function handleShutterPointerCancel() {
+    window.clearTimeout(holdTimerRef.current);
+    if (isHoldingRecordRef.current) {
+      isHoldingRecordRef.current = false;
+      stopLiveVideoRecording();
+    }
   }
 
   function handlePickGallery(e) {
@@ -1673,6 +1822,14 @@ export default function App() {
         style={{ display: 'none' }}
         onChange={handlePickGallery}
       />
+      <input
+        ref={nativeCameraInputRef}
+        type="file"
+        accept="image/*"
+        capture={facingMode === 'user' ? 'user' : 'environment'}
+        style={{ display: 'none' }}
+        onChange={handlePickGallery}
+      />
 
       {/* === MINIMAL LOCKET TOP HEADER === */}
       <header className="locket-header">
@@ -1844,17 +2001,26 @@ export default function App() {
                         gap: 14,
                       }}
                     >
-                      <ImagePlus size={44} color={activeTheme.accent} />
-                      <div style={{ color: '#c4c4d0', fontSize: 13.5, lineHeight: 1.45 }}>
+                      <Camera size={40} color={activeTheme.accent} />
+                      <div style={{ color: '#9898a6', fontSize: 13.5 }}>
                         {cameraError}
                       </div>
-                      <button
-                        className="btn-gold"
-                        style={{ width: 'auto', padding: '11px 20px' }}
-                        onClick={() => fileInputRef.current?.click()}
-                      >
-                        <ImagePlus size={17} /> Chọn ảnh / video từ máy
-                      </button>
+                      <div className="row" style={{ gap: 10 }}>
+                        <button
+                          className="btn-secondary"
+                          style={{ padding: '10px 16px' }}
+                          onClick={() => startCamera(facingMode)}
+                        >
+                          Bật Camera
+                        </button>
+                        <button
+                          className="btn-gold"
+                          style={{ width: 'auto', padding: '10px 18px' }}
+                          onClick={() => nativeCameraInputRef.current?.click()}
+                        >
+                          <Camera size={16} /> Chụp trực tiếp
+                        </button>
+                      </div>
                     </div>
                   ) : (
                     <>
@@ -1863,6 +2029,8 @@ export default function App() {
                         autoPlay
                         playsInline
                         muted
+                        onLoadedMetadata={() => setCameraReady(true)}
+                        onPlaying={() => setCameraReady(true)}
                         className="squircle-media"
                         style={{
                           transform: `${facingMode === 'user' ? 'scaleX(-1) ' : ''}scale(${liveZoom})`,
@@ -1870,12 +2038,42 @@ export default function App() {
                           transition: 'transform 0.15s ease',
                         }}
                       />
+                      {!cameraReady && (
+                        <button
+                          type="button"
+                          onClick={() => startCamera(facingMode)}
+                          style={{
+                            position: 'absolute',
+                            inset: 0,
+                            background: 'rgba(10,10,14,0.72)',
+                            border: 'none',
+                            color: '#e4e4ec',
+                            display: 'flex',
+                            flexDirection: 'column',
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                            gap: 10,
+                            cursor: 'pointer',
+                            fontWeight: 700,
+                            fontSize: 13.5,
+                          }}
+                        >
+                          <Camera size={32} color={activeTheme.accent} />
+                          <span>Chạm để bật Camera</span>
+                        </button>
+                      )}
                       <button
                         className="zoom-pill"
                         onClick={() => setLiveZoom((z) => (z === 1 ? 1.5 : z === 1.5 ? 2 : 1))}
                       >
                         {liveZoom}x
                       </button>
+                      {isRecording && (
+                        <div className="rec-pill">
+                          <span className="rec-dot" />
+                          <span>{formatTimeSec(recordSec)}</span>
+                        </div>
+                      )}
                     </>
                   )
                 ) : (() => {
@@ -1957,7 +2155,13 @@ export default function App() {
                     <ImagePlus size={23} />
                   </button>
 
-                  <button className="shutter-btn" onClick={handleCapturePhoto} aria-label="Chụp">
+                  <button
+                    className={`shutter-btn ${isRecording ? 'recording' : ''}`}
+                    onPointerDown={handleShutterPointerDown}
+                    onPointerUp={handleShutterPointerUp}
+                    onPointerCancel={handleShutterPointerCancel}
+                    aria-label="Chụp hoặc giữ quay"
+                  >
                     <div className="shutter-ring-gap">
                       <div className="shutter-inner" />
                     </div>
