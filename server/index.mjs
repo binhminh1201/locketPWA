@@ -34,6 +34,7 @@ const DEFAULT_LOCKET_API_KEY = (
 const LOCKET_FIREBASE_HEADERS = {
   'X-Android-Package': process.env.LOCKET_ANDROID_PACKAGE || 'com.locket.Locket',
   'X-Android-Cert': process.env.LOCKET_ANDROID_CERT || '187A27D3D7364A044307F56E66230F973DCCD5B7',
+  'X-Firebase-GMPID': '1:641029076083:android:eac8183b796b856d4fa606',
 };
 const LOCKET_HEADERS_BASE = {
   'User-Agent': 'Locket/1.247.3 (Android)',
@@ -1304,68 +1305,115 @@ app.post(
   })
 );
 
-async function uploadToFirebaseStorageResumable({ bucket, objectPath, buffer, contentType, idToken }) {
+async function uploadToFirebaseStorage({ bucket, objectPath, buffer, contentType, idToken }) {
   const encodedPath = encodeURIComponent(objectPath);
-  // Correct Firebase Storage resumable endpoint: /v0/b/{bucket}/o?uploadType=resumable&name={encodedPath}
-  const initUrl = `https://firebasestorage.googleapis.com/v0/b/${bucket}/o?uploadType=resumable&name=${encodedPath}`;
-  const initRes = await fetch(initUrl, {
-    method: 'POST',
-    headers: {
-      Authorization: `Firebase ${idToken}`,
-      'Content-Type': 'application/json; charset=UTF-8',
-      'x-goog-upload-protocol': 'resumable',
-      'x-goog-upload-command': 'start',
-      'x-goog-upload-header-content-length': String(buffer.length),
-      'x-goog-upload-header-content-type': contentType,
-    },
-    body: JSON.stringify({
-      name: objectPath,
-      contentType,
-      bucket,
-    }),
-  });
+  const errors = [];
 
-  const uploadUrl = initRes.headers.get('x-goog-upload-url');
-  if (!initRes.ok || !uploadUrl) {
-    const errText = await initRes.text().catch(() => '');
-    return { ok: false, status: initRes.status, error: `init ${bucket} (${initRes.status}): ${errText.slice(0, 180)}` };
-  }
-
-  const finRes = await fetch(uploadUrl, {
-    method: 'PUT',
-    headers: {
-      'Content-Type': 'application/octet-stream',
-      'x-goog-upload-offset': '0',
-      'x-goog-upload-command': 'upload, finalize',
-    },
-    body: buffer,
-  });
-  const finText = await finRes.text().catch(() => '');
-  let finData = {};
+  // Attempt A: Firebase Storage 1-shot media upload (cleanest, works on standard Firebase Storage v0)
   try {
-    finData = finText ? JSON.parse(finText) : {};
-  } catch {
-    finData = {};
-  }
-  if (!finRes.ok) {
-    return { ok: false, status: finRes.status, error: `finalize ${bucket} (${finRes.status}): ${finText.slice(0, 180)}` };
+    const mediaUrl = `https://firebasestorage.googleapis.com/v0/b/${bucket}/o?uploadType=media&name=${encodedPath}`;
+    const res = await fetch(mediaUrl, {
+      method: 'POST',
+      headers: {
+        Authorization: `Firebase ${idToken}`,
+        'Content-Type': contentType,
+        ...LOCKET_FIREBASE_HEADERS,
+      },
+      body: buffer,
+    });
+    const text = await res.text().catch(() => '');
+    if (res.ok) {
+      let data = {};
+      try {
+        data = text ? JSON.parse(text) : {};
+      } catch {
+        data = {};
+      }
+      const tokenParam = data.downloadTokens
+        ? `&token=${encodeURIComponent(String(data.downloadTokens).split(',')[0])}`
+        : '';
+      return {
+        ok: true,
+        bucket,
+        publicUrl: `https://firebasestorage.googleapis.com/v0/b/${bucket}/o/${encodedPath}?alt=media${tokenParam}`,
+      };
+    }
+    errors.push(`media ${bucket} (${res.status}): ${text.slice(0, 140)}`);
+  } catch (e) {
+    errors.push(`media ${bucket} err: ${e.message}`);
   }
 
-  let downloadTokens = finData.downloadTokens;
-  if (!downloadTokens) {
-    const metaRes = await fetch(
-      `https://firebasestorage.googleapis.com/v0/b/${bucket}/o/${encodedPath}`,
-      { headers: { Authorization: `Firebase ${idToken}` } }
-    );
-    const metaData = await metaRes.json().catch(() => ({}));
-    downloadTokens = metaData.downloadTokens;
-  }
+  // Attempt B: Firebase SDK Resumable protocol (?name=... without conflicting uploadType=resumable)
+  try {
+    const initUrl = `https://firebasestorage.googleapis.com/v0/b/${bucket}/o?name=${encodedPath}`;
+    const initRes = await fetch(initUrl, {
+      method: 'POST',
+      headers: {
+        Authorization: `Firebase ${idToken}`,
+        'Content-Type': 'application/json; charset=UTF-8',
+        'X-Goog-Upload-Protocol': 'resumable',
+        'X-Goog-Upload-Command': 'start',
+        'X-Goog-Upload-Header-Content-Length': String(buffer.length),
+        'X-Goog-Upload-Header-Content-Type': contentType,
+        ...LOCKET_FIREBASE_HEADERS,
+      },
+      body: JSON.stringify({
+        name: objectPath,
+        contentType,
+        bucket,
+      }),
+    });
 
-  const tokenParam = downloadTokens
-    ? `&token=${encodeURIComponent(String(downloadTokens).split(',')[0])}`
-    : '';
-  const publicUrl = `https://firebasestorage.googleapis.com/v0/b/${bucket}/o/${encodedPath}?alt=media${tokenParam}`;
-  return { ok: true, publicUrl, bucket };
+    const uploadUrl = initRes.headers.get('x-goog-upload-url');
+    if (!initRes.ok || !uploadUrl) {
+      const errText = await initRes.text().catch(() => '');
+      errors.push(`resumable-init ${bucket} (${initRes.status}): ${errText.slice(0, 140)}`);
+      return { ok: false, error: errors.join(' ; ') };
+    }
+
+    const finRes = await fetch(uploadUrl, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/octet-stream',
+        'X-Goog-Upload-Offset': '0',
+        'X-Goog-Upload-Command': 'upload, finalize',
+      },
+      body: buffer,
+    });
+    const finText = await finRes.text().catch(() => '');
+    let finData = {};
+    try {
+      finData = finText ? JSON.parse(finText) : {};
+    } catch {
+      finData = {};
+    }
+    if (!finRes.ok) {
+      errors.push(`resumable-put ${bucket} (${finRes.status}): ${finText.slice(0, 140)}`);
+      return { ok: false, error: errors.join(' ; ') };
+    }
+
+    let downloadTokens = finData.downloadTokens;
+    if (!downloadTokens) {
+      const metaRes = await fetch(
+        `https://firebasestorage.googleapis.com/v0/b/${bucket}/o/${encodedPath}`,
+        { headers: { Authorization: `Firebase ${idToken}`, ...LOCKET_FIREBASE_HEADERS } }
+      );
+      const metaData = await metaRes.json().catch(() => ({}));
+      downloadTokens = metaData.downloadTokens;
+    }
+
+    const tokenParam = downloadTokens
+      ? `&token=${encodeURIComponent(String(downloadTokens).split(',')[0])}`
+      : '';
+    return {
+      ok: true,
+      bucket,
+      publicUrl: `https://firebasestorage.googleapis.com/v0/b/${bucket}/o/${encodedPath}?alt=media${tokenParam}`,
+    };
+  } catch (e) {
+    errors.push(`resumable ${bucket} err: ${e.message}`);
+    return { ok: false, error: errors.join(' ; ') };
+  }
 }
 
 app.post(
@@ -1395,7 +1443,14 @@ app.post(
     }
 
     const isVideo = req.file.mimetype.startsWith('video/');
-    const ext = isVideo ? 'mp4' : 'webp';
+    const mime = req.file.mimetype || (isVideo ? 'video/mp4' : 'image/jpeg');
+    const ext = isVideo
+      ? 'mp4'
+      : mime.includes('webp')
+        ? 'webp'
+        : mime.includes('png')
+          ? 'png'
+          : 'jpg';
     const fileName = `${Date.now()}_${uuidv4().slice(0, 8)}.${ext}`;
     const objectPath = isVideo
       ? `users/${localId}/moments/videos/${fileName}`
@@ -1409,11 +1464,11 @@ app.post(
     let uploaded = null;
     const bucketErrors = [];
     for (const bucket of candidateBuckets) {
-      const attempt = await uploadToFirebaseStorageResumable({
+      const attempt = await uploadToFirebaseStorage({
         bucket,
         objectPath,
         buffer: req.file.buffer,
-        contentType: req.file.mimetype || (isVideo ? 'video/mp4' : 'image/jpeg'),
+        contentType: mime,
         idToken,
       });
       if (attempt.ok) {
@@ -1432,6 +1487,7 @@ app.post(
     const md5 = crypto.createHash('md5').update(req.file.buffer).digest('hex');
     const postHeaders = {
       ...LOCKET_HEADERS_BASE,
+      ...LOCKET_FIREBASE_HEADERS,
       Authorization: `Bearer ${idToken}`,
     };
     if (appCheckToken) postHeaders['X-Firebase-AppCheck'] = appCheckToken;

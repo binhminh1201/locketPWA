@@ -176,6 +176,7 @@ export default function App() {
   const [lkSelectedRecipients, setLkSelectedRecipients] = useState(['all']);
   const [feedSource, setFeedSource] = useState(() => (loadLocketSession() ? 'locket' : 'pwa')); // 'locket' | 'pwa'
   const [lkFeedFilter, setLkFeedFilter] = useState('all');
+  const [lastLocketError, setLastLocketError] = useState('');
 
   function showToast(msg) {
     setToast(msg);
@@ -638,9 +639,11 @@ export default function App() {
       setFeedAuthor('all');
       setTab('feed');
       if (locketSynced) {
+        setLastLocketError('');
         showToast('Đã đăng lên Locket gốc + cập nhật Widget!');
       } else if (locketErrMsg) {
-        showToast(`Lỗi đẩy Locket gốc: ${locketErrMsg}`);
+        setLastLocketError(locketErrMsg);
+        showToast(`Lỗi đẩy Locket gốc (xem chi tiết ở khung đỏ)`);
       } else {
         showToast('Đã gửi khoảnh khắc + cập nhật Widget!');
       }
@@ -1044,6 +1047,41 @@ export default function App() {
       </header>
 
       <main className="main-content">
+        {lastLocketError && (
+          <div
+            className="panel"
+            style={{
+              borderColor: 'rgba(255, 77, 79, 0.65)',
+              background: 'rgba(56, 14, 16, 0.85)',
+              gap: 8,
+            }}
+          >
+            <div className="row-between">
+              <span style={{ fontSize: 12, fontWeight: 800, color: '#ff7875' }}>
+                Chi tiết lỗi Locket gốc
+              </span>
+              <div className="row" style={{ gap: 6 }}>
+                <button
+                  className="btn-secondary"
+                  style={{ padding: '4px 8px', fontSize: 11 }}
+                  onClick={() => copyText('lkErr', lastLocketError)}
+                >
+                  <Copy size={12} /> Copy
+                </button>
+                <button
+                  className="btn-secondary"
+                  style={{ padding: '4px 8px', fontSize: 11 }}
+                  onClick={() => setLastLocketError('')}
+                >
+                  <X size={12} />
+                </button>
+              </div>
+            </div>
+            <div className="code-box" style={{ fontSize: 11, color: '#ffd6d6' }}>
+              {lastLocketError}
+            </div>
+          </div>
+        )}
         {/* === TAB 1: CAMERA & CUSTOM UPLOAD STUDIO === */}
         {tab === 'studio' && (
           <>
