@@ -19,6 +19,7 @@ import {
   Lock,
   LogOut,
   Maximize2,
+  MessageCircle,
   Minimize2,
   Move,
   Play,
@@ -233,6 +234,18 @@ export default function App() {
   const [viewsSheetMoment, setViewsSheetMoment] = useState(null);
   const [viewsCache, setViewsCache] = useState({}); // { [momentId]: { count, viewers, error } }
   const [viewsLoading, setViewsLoading] = useState(false);
+
+  // Locket Chat (Inbox + Active Thread + Inline Photo Replies)
+  const [lkConversations, setLkConversations] = useState([]);
+  const [lkChatLoading, setLkChatLoading] = useState(false);
+  const [activeChatPeer, setActiveChatPeer] = useState(null); // { uid, name, avatarUrl, conversationId }
+  const [chatMessages, setChatMessages] = useState([]);
+  const [chatMsgLoading, setChatMsgLoading] = useState(false);
+  const [chatDraft, setChatDraft] = useState('');
+  const [chatSending, setChatSending] = useState(false);
+  const [momentReplyText, setMomentReplyText] = useState({}); // { [momentId]: string }
+  const [momentReplySending, setMomentReplySending] = useState({});
+  const chatEndRef = useRef(null);
 
   // Floating Reaction Bursts: { [momentId]: [{ id, emoji, left }] }
   const [bursts, setBursts] = useState({});
@@ -557,7 +570,153 @@ export default function App() {
     if (!sess) return;
     const list = await loadLocketFeed(sess, { append: false, targetUid: 'all', limit: 45 });
     const discovered = [...new Set(list.map((m) => m.user).filter(Boolean))];
-    await loadLocketFriends(sess, discovered);
+    await Promise.all([loadLocketFriends(sess, discovered), loadLocketConversations(sess)]);
+  }
+
+  // === LOCKET CHAT ===
+  async function loadLocketConversations(explicitSession = null) {
+    const sess = explicitSession || (await ensureFreshLocketSession());
+    if (!sess) return [];
+    setLkChatLoading(true);
+    try {
+      const res = await api.locketConversations({
+        idToken: sess.idToken,
+        localId: sess.localId,
+        appCheckToken: sess.appCheckToken || undefined,
+      });
+      const list = res.conversations || [];
+      setLkConversations(list);
+      return list;
+    } catch {
+      return [];
+    } finally {
+      setLkChatLoading(false);
+    }
+  }
+
+  async function loadChatThreadMessages(peer, { silent = false } = {}) {
+    if (!peer) return;
+    const sess = await ensureFreshLocketSession();
+    if (!sess) return;
+    if (!silent) setChatMsgLoading(true);
+    try {
+      const res = await api.locketMessages({
+        idToken: sess.idToken,
+        localId: sess.localId,
+        conversationId: peer.conversationId || undefined,
+        peerUid: peer.uid,
+      });
+      if (res.conversationId && !peer.conversationId) {
+        setActiveChatPeer((prev) =>
+          prev && prev.uid === peer.uid ? { ...prev, conversationId: res.conversationId } : prev
+        );
+      }
+      setChatMessages(res.messages || []);
+    } catch {
+      // ignore transient poll error
+    } finally {
+      if (!silent) setChatMsgLoading(false);
+    }
+  }
+
+  async function openChatWithPeer({ uid, name, avatarUrl, conversationId = '' }) {
+    if (!uid) return;
+    const existing = lkConversations.find((c) => c.peerUid === uid);
+    const friend = lkFriends.find((f) => f.uid === uid);
+    const peer = {
+      uid,
+      name: name || friend?.displayName || existing?.peerName || uid.slice(0, 8),
+      avatarUrl: avatarUrl || friend?.profilePictureUrl || existing?.peerAvatarUrl || '',
+      conversationId: conversationId || existing?.conversationId || '',
+    };
+    setShowFriendsSheet(false);
+    setActiveChatPeer(peer);
+    setChatMessages([]);
+    setView('chat');
+    await loadChatThreadMessages(peer);
+    const sess = await ensureFreshLocketSession();
+    if (sess) {
+      api
+        .locketChatRead({
+          idToken: sess.idToken,
+          conversationId: peer.conversationId || undefined,
+          peerUid: peer.uid,
+          appCheckToken: sess.appCheckToken || undefined,
+        })
+        .catch(() => {});
+      setLkConversations((prev) =>
+        prev.map((c) => (c.peerUid === uid ? { ...c, unreadCount: 0, isRead: true } : c))
+      );
+    }
+  }
+
+  async function handleSendDirectChat(e) {
+    e?.preventDefault();
+    const text = chatDraft.trim();
+    if (!text || !activeChatPeer || chatSending) return;
+    const sess = await ensureFreshLocketSession();
+    if (!sess) return;
+    setChatSending(true);
+    const optimisticId = `tmp_${Date.now()}`;
+    setChatDraft('');
+    setChatMessages((prev) => [
+      ...prev,
+      {
+        id: optimisticId,
+        isMe: true,
+        text,
+        createdAt: new Date().toISOString(),
+        createdAtSec: Math.floor(Date.now() / 1000),
+        reactions: [],
+      },
+    ]);
+    try {
+      const res = await api.locketChatSend({
+        idToken: sess.idToken,
+        localId: sess.localId,
+        receiverUid: activeChatPeer.uid,
+        text,
+        appCheckToken: sess.appCheckToken || undefined,
+      });
+      const nextPeer =
+        res.conversationId && !activeChatPeer.conversationId
+          ? { ...activeChatPeer, conversationId: res.conversationId }
+          : activeChatPeer;
+      if (nextPeer !== activeChatPeer) setActiveChatPeer(nextPeer);
+      loadChatThreadMessages(nextPeer, { silent: true });
+      loadLocketConversations(sess);
+    } catch (err) {
+      setChatMessages((prev) => prev.filter((m) => m.id !== optimisticId));
+      setChatDraft(text);
+      showToast(err.message);
+    } finally {
+      setChatSending(false);
+    }
+  }
+
+  async function handleReplyToMoment(moment) {
+    const text = (momentReplyText[moment.id] || '').trim();
+    if (!text || !moment.user || momentReplySending[moment.id]) return;
+    const sess = await ensureFreshLocketSession();
+    if (!sess) return;
+    setMomentReplySending((prev) => ({ ...prev, [moment.id]: true }));
+    try {
+      await api.locketChatSend({
+        idToken: sess.idToken,
+        localId: sess.localId,
+        receiverUid: moment.user,
+        momentUid: moment.id,
+        text,
+        appCheckToken: sess.appCheckToken || undefined,
+      });
+      setMomentReplyText((prev) => ({ ...prev, [moment.id]: '' }));
+      showToast('Đã gửi tin nhắn');
+      loadLocketConversations(sess);
+    } catch (err) {
+      showToast(err.message);
+    } finally {
+      setMomentReplySending((prev) => ({ ...prev, [moment.id]: false }));
+    }
   }
 
   async function handleSelectFriendDeepHistory(uid) {
@@ -1038,6 +1197,21 @@ export default function App() {
     return () => clearTimeout(t);
   }, [recapOpen, recapIndex, activeFeedItems.length]);
 
+  // Auto-poll active chat thread every 5s & scroll to bottom on new messages
+  useEffect(() => {
+    if (view !== 'chat' || !activeChatPeer) return;
+    const timer = window.setInterval(() => {
+      loadChatThreadMessages(activeChatPeer, { silent: true });
+    }, 5000);
+    return () => window.clearInterval(timer);
+  }, [view, activeChatPeer?.uid, activeChatPeer?.conversationId]);
+
+  useEffect(() => {
+    if (view === 'chat' && activeChatPeer && chatMessages.length > 0) {
+      chatEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+    }
+  }, [view, activeChatPeer?.uid, chatMessages.length]);
+
   // Jump directly to clicked tile when switching from Grid -> Feed
   useEffect(() => {
     if (view !== 'feed' || !focusMomentId) return;
@@ -1328,6 +1502,11 @@ export default function App() {
     resolvedOverlay.text_color
   );
 
+  const totalUnreadChats = useMemo(
+    () => lkConversations.reduce((sum, c) => sum + (c.unreadCount > 0 ? c.unreadCount : !c.isRead ? 1 : 0), 0),
+    [lkConversations]
+  );
+
   return (
     <div className="locket-shell">
       {toast && <div className="toast">{toast}</div>}
@@ -1365,20 +1544,36 @@ export default function App() {
           <ChevronDown size={14} color="#8e8e9c" />
         </button>
 
-        <button
-          className="icon-btn"
-          onClick={() => {
-            if (view === 'camera') {
-              setView('grid');
-              if (locketSession && lkFeed.length === 0) syncLocketAll();
-            } else {
-              setView('camera');
-            }
-          }}
-          aria-label={view === 'camera' ? 'Lịch sử' : 'Camera'}
-        >
-          {view === 'camera' ? <Grid3X3 size={19} /> : <Camera size={19} />}
-        </button>
+        {locketSession ? (
+          <button
+            className="icon-btn"
+            style={{ position: 'relative' }}
+            onClick={() => {
+              if (view === 'chat') {
+                setActiveChatPeer(null);
+                setView('camera');
+              } else {
+                setActiveChatPeer(null);
+                setView('chat');
+                loadLocketConversations();
+              }
+            }}
+            aria-label={view === 'chat' ? 'Camera' : 'Tin nhắn'}
+          >
+            {view === 'chat' ? <Camera size={19} /> : <MessageCircle size={19} />}
+            {view !== 'chat' && totalUnreadChats > 0 && (
+              <span className="chat-badge-dot">{totalUnreadChats > 9 ? '9+' : totalUnreadChats}</span>
+            )}
+          </button>
+        ) : (
+          <button
+            className="icon-btn"
+            onClick={() => setView((v) => (v === 'camera' ? 'grid' : 'camera'))}
+            aria-label={view === 'camera' ? 'Lịch sử' : 'Camera'}
+          >
+            {view === 'camera' ? <Grid3X3 size={19} /> : <Camera size={19} />}
+          </button>
+        )}
       </header>
 
       <main className="stage-wrap">
@@ -2094,59 +2289,128 @@ export default function App() {
                         </span>
                       </div>
 
-                      <div className="react-bar">
-                        <div className="row" style={{ gap: 2 }}>
-                          {QUICK_REACTIONS.map((em) => (
+                      {isLk && !m.isOwner ? (
+                        <form
+                          className="photo-reply-bar"
+                          onSubmit={(e) => {
+                            e.preventDefault();
+                            handleReplyToMoment(m);
+                          }}
+                        >
+                          <input
+                            className="photo-reply-input"
+                            placeholder="Gửi tin nhắn..."
+                            value={momentReplyText[m.id] || ''}
+                            onChange={(e) =>
+                              setMomentReplyText((prev) => ({ ...prev, [m.id]: e.target.value }))
+                            }
+                            maxLength={240}
+                          />
+                          {(momentReplyText[m.id] || '').trim() ? (
                             <button
-                              key={em}
-                              className="react-btn"
-                              onClick={() => handleReact(m.id, em, isLk)}
+                              type="submit"
+                              className="reply-send-btn"
+                              disabled={Boolean(momentReplySending[m.id])}
+                              aria-label="Gửi"
                             >
-                              {em}
+                              <Send size={14} />
                             </button>
-                          ))}
-                        </div>
-                        <div className="row" style={{ gap: 6 }}>
-                          {isLk && m.isOwner && (
-                            <button
-                              className="icon-btn"
-                              style={{
-                                width: viewsCache[m.id]?.count ? 'auto' : 32,
-                                height: 32,
-                                padding: viewsCache[m.id]?.count ? '0 10px' : 0,
-                                gap: 5,
-                                fontSize: 12,
-                                fontWeight: 800,
-                              }}
-                              onClick={() => openMomentViews(m)}
-                              aria-label="Người xem"
-                            >
-                              <Eye size={14} color={activeTheme.accentLight} />
-                              {viewsCache[m.id]?.count > 0 && <span>{viewsCache[m.id].count}</span>}
-                            </button>
+                          ) : (
+                            <div className="row" style={{ gap: 0 }}>
+                              {['💛', '🔥', '😂'].map((em) => (
+                                <button
+                                  key={em}
+                                  type="button"
+                                  className="react-btn"
+                                  style={{ fontSize: 19, padding: '3px 5px' }}
+                                  onClick={() => handleReact(m.id, em, true)}
+                                >
+                                  {em}
+                                </button>
+                              ))}
+                              <button
+                                type="button"
+                                className="icon-btn"
+                                style={{ width: 32, height: 32, marginLeft: 2 }}
+                                onClick={() =>
+                                  openChatWithPeer({
+                                    uid: m.user,
+                                    name: m.authorName,
+                                    avatarUrl: m.authorAvatarUrl,
+                                  })
+                                }
+                                aria-label="Mở chat"
+                              >
+                                <MessageCircle size={14} color={activeTheme.accentLight} />
+                              </button>
+                              <a
+                                href={vidSrc || imgSrc}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="icon-btn"
+                                style={{ width: 32, height: 32, marginLeft: 4 }}
+                                aria-label="Tải về"
+                              >
+                                <Download size={14} />
+                              </a>
+                            </div>
                           )}
-                          <a
-                            href={vidSrc || imgSrc}
-                            target="_blank"
-                            rel="noreferrer"
-                            className="icon-btn"
-                            style={{ width: 32, height: 32 }}
-                            aria-label="Tải về"
-                          >
-                            <Download size={14} />
-                          </a>
-                          {m.isOwner && (
-                            <button
+                        </form>
+                      ) : (
+                        <div className="react-bar">
+                          <div className="row" style={{ gap: 2 }}>
+                            {QUICK_REACTIONS.map((em) => (
+                              <button
+                                key={em}
+                                className="react-btn"
+                                onClick={() => handleReact(m.id, em, isLk)}
+                              >
+                                {em}
+                              </button>
+                            ))}
+                          </div>
+                          <div className="row" style={{ gap: 6 }}>
+                            {isLk && m.isOwner && (
+                              <button
+                                className="icon-btn"
+                                style={{
+                                  width: viewsCache[m.id]?.count ? 'auto' : 32,
+                                  height: 32,
+                                  padding: viewsCache[m.id]?.count ? '0 10px' : 0,
+                                  gap: 5,
+                                  fontSize: 12,
+                                  fontWeight: 800,
+                                }}
+                                onClick={() => openMomentViews(m)}
+                                aria-label="Người xem"
+                              >
+                                <Eye size={14} color={activeTheme.accentLight} />
+                                {viewsCache[m.id]?.count > 0 && <span>{viewsCache[m.id].count}</span>}
+                              </button>
+                            )}
+                            <a
+                              href={vidSrc || imgSrc}
+                              target="_blank"
+                              rel="noreferrer"
                               className="icon-btn"
                               style={{ width: 32, height: 32 }}
-                              onClick={() => handleDeleteMoment(m.id, isLk)}
-                              aria-label="Xóa"
+                              aria-label="Tải về"
                             >
-                              <Trash2 size={14} color="#ff5c5c" />
-                            </button>
-                          )}
+                              <Download size={14} />
+                            </a>
+                            {m.isOwner && (
+                              <button
+                                className="icon-btn"
+                                style={{ width: 32, height: 32 }}
+                                onClick={() => handleDeleteMoment(m.id, isLk)}
+                                aria-label="Xóa"
+                              >
+                                <Trash2 size={14} color="#ff5c5c" />
+                              </button>
+                            )}
+                          </div>
                         </div>
-                      </div>
+                      )}
                     </article>
                   );
                 })}
@@ -2300,6 +2564,225 @@ export default function App() {
                 <RefreshCw size={18} />
               </button>
             </div>
+          </div>
+        )}
+
+        {/* ============================================================ */}
+        {/* VIEW 4: MINIMAL LOCKET CHAT (INBOX & LIVE THREAD)            */}
+        {/* ============================================================ */}
+        {view === 'chat' && (
+          <div className="view-animate chat-screen">
+            {!activeChatPeer ? (
+              <>
+                <div className="row-between">
+                  <span style={{ fontWeight: 800, fontSize: 18 }}>Tin nhắn</span>
+                  <button
+                    className="icon-btn"
+                    style={{ width: 34, height: 34 }}
+                    disabled={lkChatLoading}
+                    onClick={() => loadLocketConversations()}
+                    aria-label="Tải lại"
+                  >
+                    <RefreshCw size={14} />
+                  </button>
+                </div>
+
+                {lkFriends.length > 0 && (
+                  <div className="recipient-strip">
+                    {lkFriends.map((f) => (
+                      <button
+                        key={f.uid}
+                        type="button"
+                        className="recipient-item"
+                        onClick={() =>
+                          openChatWithPeer({
+                            uid: f.uid,
+                            name: f.displayName,
+                            avatarUrl: f.profilePictureUrl,
+                          })
+                        }
+                      >
+                        <div className="recipient-ring">
+                          <div className="recipient-inner">
+                            {f.profilePictureUrl ? (
+                              <img src={f.profilePictureUrl} alt={f.displayName} />
+                            ) : (
+                              f.displayName.slice(0, 1).toUpperCase()
+                            )}
+                          </div>
+                        </div>
+                        <span className="recipient-name">{f.firstName || f.displayName}</span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+
+                {lkChatLoading && lkConversations.length === 0 ? (
+                  <div style={{ padding: '28px 0', textAlign: 'center', color: '#8e8e9c', fontSize: 13 }}>
+                    Đang tải...
+                  </div>
+                ) : lkConversations.length === 0 ? (
+                  <div className="panel" style={{ textAlign: 'center', padding: 26, color: '#8e8e9c', fontSize: 13.5 }}>
+                    Chưa có tin nhắn
+                  </div>
+                ) : (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 8, paddingBottom: 24 }}>
+                    {lkConversations.map((c) => {
+                      const hasUnread = c.unreadCount > 0 || !c.isRead;
+                      const preview = c.latestMessage?.text
+                        ? c.latestMessage.text
+                        : c.latestMessage?.thumbnailUrl || c.latestMessage?.replyMoment
+                          ? 'Đã trả lời ảnh'
+                          : '';
+                      return (
+                        <div
+                          key={c.conversationId}
+                          className="friend-list-row"
+                          onClick={() =>
+                            openChatWithPeer({
+                              uid: c.peerUid,
+                              name: c.peerName,
+                              avatarUrl: c.peerAvatarUrl,
+                              conversationId: c.conversationId,
+                            })
+                          }
+                        >
+                          <div className="row" style={{ minWidth: 0, flex: 1 }}>
+                            <span className="avatar-circle" style={{ width: 42, height: 42 }}>
+                              {c.peerAvatarUrl ? (
+                                <img src={c.peerAvatarUrl} alt={c.peerName} />
+                              ) : (
+                                c.peerName.slice(0, 1).toUpperCase()
+                              )}
+                            </span>
+                            <div style={{ minWidth: 0, flex: 1 }}>
+                              <div className="row-between" style={{ gap: 6 }}>
+                                <span style={{ fontWeight: hasUnread ? 800 : 700, fontSize: 14.5 }}>
+                                  {c.peerName}
+                                </span>
+                                {c.latestMessage?.createdAt && (
+                                  <span style={{ fontSize: 11.5, color: '#7a7a88', flexShrink: 0 }}>
+                                    {formatRelativeTime(c.latestMessage.createdAt)}
+                                  </span>
+                                )}
+                              </div>
+                              {preview && (
+                                <div
+                                  style={{
+                                    fontSize: 12.5,
+                                    color: hasUnread ? '#f2f2f7' : '#8e8e9c',
+                                    fontWeight: hasUnread ? 700 : 500,
+                                    overflow: 'hidden',
+                                    textOverflow: 'ellipsis',
+                                    whiteSpace: 'nowrap',
+                                    marginTop: 2,
+                                  }}
+                                >
+                                  {c.latestMessage?.sender === locketSession?.localId ? 'Bạn: ' : ''}
+                                  {preview}
+                                </div>
+                              )}
+                            </div>
+                          </div>
+                          {hasUnread && <span className="chat-unread-dot" />}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </>
+            ) : (
+              <>
+                <div className="row-between">
+                  <div className="row" style={{ gap: 10 }}>
+                    <button
+                      className="icon-btn"
+                      style={{ width: 34, height: 34 }}
+                      onClick={() => setActiveChatPeer(null)}
+                      aria-label="Quay lại"
+                    >
+                      <ChevronLeft size={18} />
+                    </button>
+                    <span className="avatar-circle" style={{ width: 34, height: 34 }}>
+                      {activeChatPeer.avatarUrl ? (
+                        <img src={activeChatPeer.avatarUrl} alt="" />
+                      ) : (
+                        activeChatPeer.name.slice(0, 1).toUpperCase()
+                      )}
+                    </span>
+                    <span style={{ fontWeight: 800, fontSize: 15.5 }}>{activeChatPeer.name}</span>
+                  </div>
+                  <button
+                    className="icon-btn"
+                    style={{ width: 34, height: 34 }}
+                    onClick={() => loadChatThreadMessages(activeChatPeer)}
+                    aria-label="Tải lại"
+                  >
+                    <RefreshCw size={14} />
+                  </button>
+                </div>
+
+                <div className="chat-thread-list">
+                  {chatMsgLoading && chatMessages.length === 0 ? (
+                    <div style={{ padding: '28px 0', textAlign: 'center', color: '#8e8e9c', fontSize: 13 }}>
+                      Đang tải...
+                    </div>
+                  ) : chatMessages.length === 0 ? (
+                    <div style={{ padding: '32px 0', textAlign: 'center', color: '#7a7a88', fontSize: 13 }}>
+                      Bắt đầu cuộc trò chuyện
+                    </div>
+                  ) : (
+                    chatMessages.map((msg) => (
+                      <div
+                        key={msg.id}
+                        className={`chat-bubble-row ${msg.isMe ? 'me' : 'peer'}`}
+                      >
+                        {msg.thumbnailUrl && (
+                          <img
+                            src={msg.thumbnailUrl}
+                            alt=""
+                            className="chat-moment-thumb"
+                            loading="lazy"
+                          />
+                        )}
+                        {msg.text && <div className="chat-bubble">{msg.text}</div>}
+                        <div className="row" style={{ gap: 6 }}>
+                          {msg.createdAt && (
+                            <span className="chat-meta-time">
+                              {formatExactViewTime(msg.createdAt)}
+                            </span>
+                          )}
+                          {Array.isArray(msg.reactions) && msg.reactions.length > 0 && (
+                            <span style={{ fontSize: 13 }}>
+                              {msg.reactions.map((r) => r.emoji).join('')}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    ))
+                  )}
+                  <div ref={chatEndRef} />
+                </div>
+
+                <form className="chat-composer" onSubmit={handleSendDirectChat}>
+                  <input
+                    className="photo-reply-input"
+                    placeholder="Nhắn tin..."
+                    value={chatDraft}
+                    onChange={(e) => setChatDraft(e.target.value)}
+                    maxLength={400}
+                  />
+                  <button
+                    type="submit"
+                    className="reply-send-btn"
+                    disabled={!chatDraft.trim() || chatSending}
+                    aria-label="Gửi"
+                  >
+                    <Send size={15} />
+                  </button>
+                </form>
+              </>
+            )}
           </div>
         )}
       </main>
@@ -2539,9 +3022,27 @@ export default function App() {
                       )}
                     </div>
                   </div>
-                  {selectedFriendUid === f.uid && (
-                    <Check size={17} color={activeTheme.accent} />
-                  )}
+                  <div className="row" style={{ gap: 6 }}>
+                    <button
+                      type="button"
+                      className="icon-btn"
+                      style={{ width: 32, height: 32 }}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        openChatWithPeer({
+                          uid: f.uid,
+                          name: f.displayName,
+                          avatarUrl: f.profilePictureUrl,
+                        });
+                      }}
+                      aria-label="Nhắn tin"
+                    >
+                      <MessageCircle size={14} color={activeTheme.accentLight} />
+                    </button>
+                    {selectedFriendUid === f.uid && (
+                      <Check size={17} color={activeTheme.accent} />
+                    )}
+                  </div>
                 </div>
               ))}
             </div>

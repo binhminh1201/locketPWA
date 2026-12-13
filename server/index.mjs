@@ -1805,6 +1805,269 @@ app.post(
   })
 );
 
+// === LOCKET CHAT: CONVERSATIONS, MESSAGES & PHOTO REPLIES ===
+async function fetchLocketUserConversations(localId, idToken) {
+  const url = `https://firestore.googleapis.com/v1/projects/locket-4252a/databases/(default)/documents/users/${encodeURIComponent(localId)}/conversations?pageSize=100`;
+  const r = await fetch(url, {
+    headers: { Authorization: `Bearer ${idToken}` },
+  });
+  if (!r.ok) return { ok: false, status: r.status, items: [] };
+  const data = await r.json().catch(() => ({}));
+  const docs = Array.isArray(data.documents) ? data.documents : [];
+  const items = [];
+  for (const doc of docs) {
+    const d = decodeFirestoreDoc(doc);
+    if (!d) continue;
+    const cid = String(doc.name || '').split('/').pop() || '';
+    const members = Array.isArray(d.members) ? d.members.filter(Boolean) : [];
+    const peerUid = members.find((m) => m !== localId) || d.with_user || d.peer_uid || '';
+    const latest = d.latest_message && typeof d.latest_message === 'object' ? d.latest_message : {};
+    const latestTs = parseFlexibleTimestamp(latest.created_at || d.updated_at || d.last_message_at);
+    const otherReadTs = parseFlexibleTimestamp(d.other_last_read_at);
+    items.push({
+      conversationId: cid,
+      peerUid,
+      members,
+      unreadCount: Number(d.unread_count || 0),
+      isRead: d.is_read !== undefined ? Boolean(d.is_read) : Number(d.unread_count || 0) === 0,
+      otherLastReadAt: otherReadTs.iso,
+      latestMessage: {
+        text: String(latest.body || latest.text || ''),
+        sender: String(latest.sender || ''),
+        thumbnailUrl: String(latest.thumbnail_url || ''),
+        replyMoment: String(latest.reply_moment || ''),
+        createdAt: latestTs.iso,
+        createdAtSec: latestTs.sec,
+      },
+    });
+  }
+  items.sort((a, b) => (b.latestMessage.createdAtSec || 0) - (a.latestMessage.createdAtSec || 0));
+  return { ok: true, status: r.status, items };
+}
+
+app.post(
+  '/api/locket/conversations',
+  asyncHandler(async (req, res) => {
+    const idToken = String(req.body.idToken || '').trim();
+    const localId = String(req.body.localId || '').trim();
+    const appCheckToken = String(req.body.appCheckToken || '').trim();
+    if (!idToken || !localId) {
+      return res.status(401).json({ error: 'Thiếu idToken hoặc localId.' });
+    }
+
+    const convRes = await fetchLocketUserConversations(localId, idToken);
+    const peerUids = [...new Set(convRes.items.map((c) => c.peerUid).filter(Boolean))];
+    const profileMap = await resolveLocketUsersBatch(peerUids, idToken, appCheckToken);
+
+    const conversations = convRes.items.map((c) => {
+      const p = profileMap.get(c.peerUid);
+      return {
+        ...c,
+        peerName: p?.displayName || (c.peerUid ? c.peerUid.slice(0, 8) : 'Locket'),
+        peerUsername: p?.username || '',
+        peerAvatarUrl: p?.profilePictureUrl || '',
+      };
+    });
+
+    res.json({ conversations });
+  })
+);
+
+app.post(
+  '/api/locket/messages',
+  asyncHandler(async (req, res) => {
+    const idToken = String(req.body.idToken || '').trim();
+    const localId = String(req.body.localId || '').trim();
+    let conversationId = String(req.body.conversationId || '').trim();
+    const peerUid = String(req.body.peerUid || '').trim();
+    const limit = Math.max(20, Math.min(120, Number(req.body.limit || 80)));
+    if (!idToken || !localId) {
+      return res.status(401).json({ error: 'Thiếu idToken hoặc localId.' });
+    }
+
+    if (!conversationId && peerUid) {
+      const convRes = await fetchLocketUserConversations(localId, idToken);
+      const found = convRes.items.find(
+        (c) => c.peerUid === peerUid || (Array.isArray(c.members) && c.members.includes(peerUid))
+      );
+      if (found) conversationId = found.conversationId;
+    }
+
+    if (!conversationId) {
+      return res.json({ conversationId: '', messages: [] });
+    }
+
+    const baseUrl = `https://firestore.googleapis.com/v1/projects/locket-4252a/databases/(default)/documents/conversations/${encodeURIComponent(conversationId)}`;
+    let docs = [];
+
+    // Try runQuery ordered newest-first (gets latest N messages even in long threads)
+    try {
+      const qr = await fetch(`${baseUrl}:runQuery`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${idToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          structuredQuery: {
+            from: [{ collectionId: 'messages' }],
+            orderBy: [{ field: { fieldPath: 'created_at' }, direction: 'DESCENDING' }],
+            limit,
+          },
+        }),
+      });
+      if (qr.ok) {
+        const rows = await qr.json().catch(() => []);
+        if (Array.isArray(rows)) {
+          docs = rows.map((row) => row?.document).filter(Boolean);
+        }
+      }
+    } catch {
+      // fallback below
+    }
+
+    if (docs.length === 0) {
+      const lr = await fetch(`${baseUrl}/messages?pageSize=${limit}`, {
+        headers: { Authorization: `Bearer ${idToken}` },
+      });
+      if (lr.ok) {
+        const j = await lr.json().catch(() => ({}));
+        docs = Array.isArray(j.documents) ? j.documents : [];
+      }
+    }
+
+    const messages = docs
+      .map((doc) => {
+        const d = decodeFirestoreDoc(doc);
+        if (!d) return null;
+        const msgId = String(doc.name || '').split('/').pop() || uuidv4();
+        const ts = parseFlexibleTimestamp(d.created_at || d.date);
+        const rawReacts = Array.isArray(d.reactions) ? d.reactions : [];
+        const reactions = rawReacts
+          .map((r) =>
+            r && typeof r === 'object'
+              ? {
+                  sender: String(r.sender || ''),
+                  emoji: String(r.emoji || r.string || ''),
+                }
+              : null
+          )
+          .filter((r) => r && r.emoji);
+        const body = String(d.body ?? d.text ?? d.msg ?? '').replace(/\u200b/g, '').trim();
+        return {
+          id: msgId,
+          conversationId,
+          sender: String(d.sender || ''),
+          isMe: String(d.sender || '') === localId,
+          text: body,
+          thumbnailUrl: String(d.thumbnail_url || ''),
+          replyMoment: String(d.reply_moment || d.moment_uid || ''),
+          reactions,
+          createdAt: ts.iso,
+          createdAtSec: ts.sec,
+        };
+      })
+      .filter((m) => m && (m.text || m.thumbnailUrl || m.replyMoment))
+      .sort((a, b) => (a.createdAtSec || 0) - (b.createdAtSec || 0));
+
+    res.json({ conversationId, messages });
+  })
+);
+
+app.post(
+  '/api/locket/chat/send',
+  asyncHandler(async (req, res) => {
+    const idToken = String(req.body.idToken || '').trim();
+    const localId = String(req.body.localId || '').trim();
+    const receiverUid = String(req.body.receiverUid || '').trim();
+    const momentUid = req.body.momentUid ? String(req.body.momentUid).trim() : null;
+    const rawText = String(req.body.text || '').trim();
+    const appCheckToken = String(req.body.appCheckToken || '').trim();
+
+    if (!idToken || !receiverUid) {
+      return res.status(400).json({ error: 'Thiếu idToken hoặc receiverUid.' });
+    }
+    if (!rawText && !momentUid) {
+      return res.status(400).json({ error: 'Tin nhắn trống.' });
+    }
+
+    const headers = {
+      ...LOCKET_HEADERS_BASE,
+      Authorization: `Bearer ${idToken}`,
+    };
+    if (appCheckToken) headers['X-Firebase-AppCheck'] = appCheckToken;
+
+    const clientToken = uuidv4().toUpperCase();
+    const payload = {
+      receiver_uid: receiverUid,
+      msg: rawText || '\u200b',
+      moment_uid: momentUid,
+      from_memory: false,
+      intensity: {
+        value: '0',
+        '@type': 'type.googleapis.com/google.protobuf.Int64Value',
+      },
+      client_token: clientToken,
+      analytics: buildLocketAnalytics(localId),
+    };
+
+    const lkRes = await fetch('https://api.locketcamera.com/sendChatMessageV2', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ data: payload }),
+    });
+    const data = await lkRes.json().catch(() => ({}));
+    const resultObj = data?.result || data || {};
+    const innerStatus = Number(resultObj.status || lkRes.status || 200);
+    const innerErrors = Array.isArray(resultObj.errors) ? resultObj.errors : [];
+
+    if (!lkRes.ok || innerStatus >= 400 || innerErrors.length > 0) {
+      return res.status(lkRes.ok ? 400 : lkRes.status).json({
+        error: innerErrors[0] || data.error?.message || `Gửi tin nhắn thất bại (${innerStatus})`,
+      });
+    }
+
+    const resData = resultObj.data || resultObj || {};
+    res.json({
+      ok: true,
+      conversationId: resData.conversation_uid || '',
+      messageId: resData.msg_id || clientToken,
+      clientToken,
+      createdAt: new Date().toISOString(),
+    });
+  })
+);
+
+app.post(
+  '/api/locket/chat/read',
+  asyncHandler(async (req, res) => {
+    const idToken = String(req.body.idToken || '').trim();
+    const conversationId = String(req.body.conversationId || '').trim();
+    const peerUid = String(req.body.peerUid || '').trim();
+    const appCheckToken = String(req.body.appCheckToken || '').trim();
+    if (!idToken || (!conversationId && !peerUid)) {
+      return res.json({ ok: false });
+    }
+    const headers = {
+      ...LOCKET_HEADERS_BASE,
+      Authorization: `Bearer ${idToken}`,
+    };
+    if (appCheckToken) headers['X-Firebase-AppCheck'] = appCheckToken;
+
+    const payload = { send_read_receipt: true };
+    if (conversationId) payload.conversation_uid = conversationId;
+    if (peerUid) payload.other_user_id = peerUid;
+
+    await fetch('https://api.locketcamera.com/markAsRead', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ data: payload }),
+    }).catch(() => {});
+
+    res.json({ ok: true });
+  })
+);
+
 app.post(
   '/api/locket/react',
   asyncHandler(async (req, res) => {

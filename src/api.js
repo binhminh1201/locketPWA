@@ -62,6 +62,14 @@ export const api = {
     request('/api/locket/feed', { method: 'POST', body: JSON.stringify(payload) }),
   locketViews: (payload) =>
     request('/api/locket/views', { method: 'POST', body: JSON.stringify(payload) }),
+  locketConversations: (payload) =>
+    request('/api/locket/conversations', { method: 'POST', body: JSON.stringify(payload) }),
+  locketMessages: (payload) =>
+    request('/api/locket/messages', { method: 'POST', body: JSON.stringify(payload) }),
+  locketChatSend: (payload) =>
+    request('/api/locket/chat/send', { method: 'POST', body: JSON.stringify(payload) }),
+  locketChatRead: (payload) =>
+    request('/api/locket/chat/read', { method: 'POST', body: JSON.stringify(payload) }),
   locketReact: (payload) =>
     request('/api/locket/react', { method: 'POST', body: JSON.stringify(payload) }),
   locketDelete: (payload) =>
