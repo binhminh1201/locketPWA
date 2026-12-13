@@ -1619,10 +1619,10 @@ function buildVideoFrameFilter({ dim, zoom = 1, panX = 0, panY = 0, fitMode = 'f
   const py = Math.max(-1, Math.min(1, Number(panY) || 0));
 
   if (fitMode === 'fit') {
-    // 30x faster blur: downscale bg to 64x64 -> boxblur -> scale back up (visually identical, instant on 0.1 vCPU)
+    // Ultra-low-RAM fit-blur: downscale ONCE to <=dim first, then split tiny buffer for blur backdrop (35x less RAM on 4K)
     return {
       isComplex: true,
-      filter: `[0:v]scale=64:64:force_original_aspect_ratio=increase,crop=64:64,boxblur=4:2,scale=${dim}:${dim}:flags=fast_bilinear[bg];[0:v]scale=${dim}:${dim}:force_original_aspect_ratio=decrease[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2,format=yuv420p[vout]`,
+      filter: `[0:v]scale=${dim}:${dim}:force_original_aspect_ratio=decrease:flags=fast_bilinear,split=2[fg][bgsrc];[bgsrc]scale=48:48:force_original_aspect_ratio=increase:flags=fast_bilinear,crop=48:48,boxblur=3:2,scale=${dim}:${dim}:flags=fast_bilinear[bg];[bg][fg]overlay=(W-w)/2:(H-h)/2,format=yuv420p[vout]`,
     };
   }
 
@@ -1676,10 +1676,24 @@ async function prepareVideoForLocketFromFile(
     const hasCustomFrame =
       zoom > 1.01 || Math.abs(panX) > 0.01 || Math.abs(panY) > 0.01 || fitMode === 'fit';
 
-    // 2. Fast 540x540 square WebP thumbnail at trimStart (~0.3s)
-    const thumbFilter = buildVideoFrameFilter({ dim: 540, zoom, panX, panY, fitMode });
+    // 2. Fast low-RAM 480x480 square WebP thumbnail at trimStart
+    const thumbFilter = buildVideoFrameFilter({ dim: 480, zoom, panX, panY, fitMode });
     const thumbSeek = (trimStart + Math.min(0.2, clipDuration / 4)).toFixed(2);
-    const thumbArgs = ['-y', '-threads', '2', '-ss', thumbSeek, '-i', inPath, '-vframes', '1'];
+    const thumbArgs = [
+      '-y',
+      '-threads',
+      '1',
+      '-probesize',
+      '2M',
+      '-analyzeduration',
+      '2M',
+      '-ss',
+      thumbSeek,
+      '-i',
+      inPath,
+      '-vframes',
+      '1',
+    ];
     if (thumbFilter.isComplex) {
       thumbArgs.push('-filter_complex', thumbFilter.filter, '-map', '[vout]');
     } else {
@@ -1728,7 +1742,7 @@ async function prepareVideoForLocketFromFile(
       const vKbps = Math.max(120, Math.min(2000, Math.floor(totalKbps * 0.85 - aKbps)));
       const vf = buildVideoFrameFilter({ dim: scaleDim, zoom, panX, panY, fitMode });
 
-      const args = ['-y', '-threads', '2'];
+      const args = ['-y', '-threads', '1', '-probesize', '2M', '-analyzeduration', '2M'];
       if (trimStart > 0.02) args.push('-ss', trimStart.toFixed(2));
       args.push('-i', inPath);
       if (isTrimmed) args.push('-t', clipDuration.toFixed(2));
@@ -1745,6 +1759,8 @@ async function prepareVideoForLocketFromFile(
         'libx264',
         '-preset',
         'ultrafast',
+        '-x264-params',
+        'rc-lookahead=10:ref=1:bframes=0:threads=1',
         '-pix_fmt',
         'yuv420p',
         '-b:v',

@@ -20,6 +20,11 @@ async function request(path, options = {}) {
   const res = await fetch(path, { ...options, headers });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
+    if (res.status === 502 || res.status === 503 || res.status === 504) {
+      throw new Error(
+        `Server Render vừa quá tải hoặc đang khởi động lại (${res.status}) — chờ 10 giây rồi thử lại (với video dài nên cắt đoạn <= 15s).`
+      );
+    }
     throw new Error(data.error || `Request failed (${res.status})`);
   }
   return data;
