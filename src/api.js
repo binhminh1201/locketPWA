@@ -43,4 +43,14 @@ export const api = {
   reactMoment: (id, emoji) =>
     request(`/api/moments/${id}/react`, { method: 'POST', body: JSON.stringify({ emoji }) }),
   deleteMoment: (id) => request(`/api/moments/${id}`, { method: 'DELETE' }),
+
+  // Locket Original Bridge
+  locketLogin: (payload) =>
+    request('/api/locket/login', { method: 'POST', body: JSON.stringify(payload) }),
+  locketRefresh: (payload) =>
+    request('/api/locket/refresh', { method: 'POST', body: JSON.stringify(payload) }),
+  locketFeed: (payload) =>
+    request('/api/locket/feed', { method: 'POST', body: JSON.stringify(payload) }),
+  locketUpload: (formData) =>
+    request('/api/locket/upload', { method: 'POST', body: formData }),
 };

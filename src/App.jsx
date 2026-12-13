@@ -9,6 +9,7 @@ import {
   Heart,
   ImagePlus,
   Layers,
+  Link2,
   LogOut,
   RefreshCw,
   Send,
@@ -16,6 +17,7 @@ import {
   Sparkles,
   SwitchCamera,
   Trash2,
+  Unlink,
   UserPlus,
   Users,
   X,
@@ -30,6 +32,21 @@ import {
 
 const AVATAR_CHOICES = ['👑', '⚡', '🔥', '🦊', '🐱', '🌙', '🎧', '💎'];
 const QUICK_REACTIONS = ['❤️', '🔥', '😂', '🥹', '✨'];
+const LOCKET_BRIDGE_KEY = 'locket_bridge_session_v1';
+
+function loadLocketSession() {
+  try {
+    const raw = localStorage.getItem(LOCKET_BRIDGE_KEY);
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+}
+
+function saveLocketSession(session) {
+  if (session) localStorage.setItem(LOCKET_BRIDGE_KEY, JSON.stringify(session));
+  else localStorage.removeItem(LOCKET_BRIDGE_KEY);
+}
 
 function formatRelativeTime(iso) {
   const diffSec = Math.max(0, Math.floor((Date.now() - new Date(iso).getTime()) / 1000));
@@ -131,6 +148,17 @@ export default function App() {
   // Friends & Widget state
   const [friendQuery, setFriendQuery] = useState('');
   const [copiedKey, setCopiedKey] = useState('');
+
+  // Locket Original Bridge state
+  const [locketSession, setLocketSession] = useState(() => loadLocketSession());
+  const [syncToLocket, setSyncToLocket] = useState(true);
+  const [lkEmail, setLkEmail] = useState('');
+  const [lkPassword, setLkPassword] = useState('');
+  const [lkApiKey, setLkApiKey] = useState(() => loadLocketSession()?.apiKey || '');
+  const [lkAppCheck, setLkAppCheck] = useState(() => loadLocketSession()?.appCheckToken || '');
+  const [lkAuthLoading, setLkAuthLoading] = useState(false);
+  const [lkFeed, setLkFeed] = useState([]);
+  const [lkFeedLoading, setLkFeedLoading] = useState(false);
 
   function showToast(msg) {
     setToast(msg);
@@ -314,17 +342,94 @@ export default function App() {
     });
   }
 
+  async function ensureFreshLocketSession() {
+    if (!locketSession) return null;
+    const isNearExpiry = locketSession.expiresAt && Date.now() > locketSession.expiresAt - 120000;
+    if (!isNearExpiry || !locketSession.refreshToken) return locketSession;
+    try {
+      const refreshed = await api.locketRefresh({
+        refreshToken: locketSession.refreshToken,
+        apiKey: locketSession.apiKey,
+      });
+      const updated = {
+        ...locketSession,
+        idToken: refreshed.idToken,
+        refreshToken: refreshed.refreshToken,
+        localId: refreshed.localId || locketSession.localId,
+        expiresAt: Date.now() + (refreshed.expiresIn || 3600) * 1000,
+      };
+      setLocketSession(updated);
+      saveLocketSession(updated);
+      return updated;
+    } catch {
+      return locketSession;
+    }
+  }
+
+  async function handleLocketLogin(e) {
+    e.preventDefault();
+    setLkAuthLoading(true);
+    try {
+      const res = await api.locketLogin({
+        email: lkEmail,
+        password: lkPassword,
+        apiKey: lkApiKey.trim() || undefined,
+      });
+      const session = {
+        ...res,
+        apiKey: lkApiKey.trim(),
+        appCheckToken: lkAppCheck.trim(),
+        expiresAt: Date.now() + (res.expiresIn || 3600) * 1000,
+      };
+      setLocketSession(session);
+      saveLocketSession(session);
+      setLkPassword('');
+      showToast(`Đã kết nối Locket gốc (${session.email})!`);
+      loadLocketFeed(session);
+    } catch (err) {
+      showToast(err.message);
+    } finally {
+      setLkAuthLoading(false);
+    }
+  }
+
+  function handleLocketDisconnect() {
+    setLocketSession(null);
+    saveLocketSession(null);
+    setLkFeed([]);
+    showToast('Đã ngắt kết nối Locket gốc.');
+  }
+
+  async function loadLocketFeed(explicitSession = null) {
+    const sess = explicitSession || (await ensureFreshLocketSession());
+    if (!sess) return;
+    setLkFeedLoading(true);
+    try {
+      const res = await api.locketFeed({
+        idToken: sess.idToken,
+        appCheckToken: sess.appCheckToken || undefined,
+      });
+      setLkFeed(res.moments || []);
+    } catch (err) {
+      showToast(`Locket gốc: ${err.message}`);
+    } finally {
+      setLkFeedLoading(false);
+    }
+  }
+
   async function handlePublishMoment() {
     if (!draft) return;
     setUploading(true);
     try {
-      const form = new FormData();
+      let mediaBlob;
+      let mediaName;
       if (draft.type === 'video' && draft.file) {
-        form.append('media', draft.file, draft.file.name || 'moment.mp4');
+        mediaBlob = draft.file;
+        mediaName = draft.file.name || 'moment.mp4';
       } else {
         const imgEl = previewImgRef.current;
         if (!imgEl) throw new Error('Ảnh xem trước chưa sẵn sàng.');
-        const blob = await renderSquareMomentBlob({
+        mediaBlob = await renderSquareMomentBlob({
           source: imgEl,
           mirror: false,
           zoom,
@@ -334,8 +439,11 @@ export default function App() {
           badgeText: resolvedBadgeText,
           bakeOverlays,
         });
-        form.append('media', blob, `locket_${Date.now()}.jpg`);
+        mediaName = `locket_${Date.now()}.jpg`;
       }
+
+      const form = new FormData();
+      form.append('media', mediaBlob, mediaName);
       form.append('caption', caption);
       form.append('captionStyle', captionStyleId);
       form.append('badgeType', badgeId);
@@ -344,11 +452,36 @@ export default function App() {
       form.append('recipients', JSON.stringify(selectedRecipients));
 
       await api.uploadMoment(form);
+
+      let locketSynced = false;
+      let locketErrMsg = '';
+      if (locketSession && syncToLocket) {
+        try {
+          const fresh = await ensureFreshLocketSession();
+          const lkForm = new FormData();
+          lkForm.append('media', mediaBlob, mediaName);
+          lkForm.append('idToken', fresh.idToken);
+          lkForm.append('localId', fresh.localId);
+          lkForm.append('caption', caption);
+          if (fresh.appCheckToken) lkForm.append('appCheckToken', fresh.appCheckToken);
+          await api.locketUpload(lkForm);
+          locketSynced = true;
+        } catch (err) {
+          locketErrMsg = err.message;
+        }
+      }
+
       clearDraft();
       await loadMoments('all');
       setFeedAuthor('all');
       setTab('feed');
-      showToast('Đã gửi khoảnh khắc + cập nhật Widget!');
+      if (locketSynced) {
+        showToast('Đã gửi lên PWA + đồng bộ lên Locket gốc!');
+      } else if (locketErrMsg) {
+        showToast(`Đã lưu PWA, nhưng Locket gốc lỗi: ${locketErrMsg}`);
+      } else {
+        showToast('Đã gửi khoảnh khắc + cập nhật Widget!');
+      }
     } catch (err) {
       showToast(err.message);
     } finally {
@@ -803,9 +936,45 @@ export default function App() {
                   </div>
                 </div>
 
+                {locketSession ? (
+                  <label
+                    className="row"
+                    style={{
+                      fontSize: 13,
+                      color: '#ffe066',
+                      fontWeight: 700,
+                      cursor: 'pointer',
+                      padding: '8px 10px',
+                      borderRadius: 12,
+                      background: 'rgba(255, 184, 0, 0.12)',
+                      border: '1px solid rgba(255, 184, 0, 0.35)',
+                    }}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={syncToLocket}
+                      onChange={(e) => setSyncToLocket(e.target.checked)}
+                      style={{ accentColor: '#FFB800' }}
+                    />
+                    Đồng bộ đăng thẳng lên Locket gốc ({locketSession.email})
+                  </label>
+                ) : (
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    onClick={() => setTab('locket')}
+                  >
+                    <Link2 size={15} /> Liên kết tài khoản Locket gốc để đăng đồng bộ
+                  </button>
+                )}
+
                 <button className="btn-gold" disabled={uploading} onClick={handlePublishMoment}>
                   <Send size={18} />
-                  {uploading ? 'Đang đăng...' : 'Gửi khoảnh khắc'}
+                  {uploading
+                    ? 'Đang đăng...'
+                    : locketSession && syncToLocket
+                      ? 'Gửi lên PWA + Locket gốc'
+                      : 'Gửi khoảnh khắc'}
                 </button>
               </div>
             )}
@@ -978,7 +1147,157 @@ export default function App() {
           </>
         )}
 
-        {/* === TAB 3: FRIENDS & WIDGET SETUP === */}
+        {/* === TAB 3: LOCKET ORIGINAL BRIDGE === */}
+        {tab === 'locket' && (
+          <>
+            {!locketSession ? (
+              <form className="panel" onSubmit={handleLocketLogin}>
+                <div className="row">
+                  <Link2 size={18} color="#FFB800" />
+                  <div style={{ fontWeight: 800, fontSize: 15 }}>
+                    Đăng nhập tài khoản Locket gốc
+                  </div>
+                </div>
+                <div style={{ fontSize: 13, color: '#9a9aa6', lineHeight: 1.45 }}>
+                  Kết nối để ảnh chỉnh sửa từ Studio (chọn thư viện, filter, badge, caption) tự động đăng thẳng lên app Locket gốc và xem feed Locket ngay tại đây.
+                </div>
+
+                <input
+                  className="input"
+                  type="email"
+                  placeholder="Email tài khoản Locket gốc"
+                  value={lkEmail}
+                  onChange={(e) => setLkEmail(e.target.value)}
+                  required
+                />
+                <input
+                  className="input"
+                  type="password"
+                  placeholder="Mật khẩu Locket gốc"
+                  value={lkPassword}
+                  onChange={(e) => setLkPassword(e.target.value)}
+                  required
+                />
+                <input
+                  className="input"
+                  placeholder="Firebase API Key của Locket (để trống nếu đã set env trên Render)"
+                  value={lkApiKey}
+                  onChange={(e) => setLkApiKey(e.target.value)}
+                />
+                <input
+                  className="input"
+                  placeholder="X-Firebase-AppCheck (tùy chọn, để trống nếu không bị 403)"
+                  value={lkAppCheck}
+                  onChange={(e) => setLkAppCheck(e.target.value)}
+                />
+
+                <button className="btn-gold" disabled={lkAuthLoading}>
+                  <Link2 size={17} />
+                  {lkAuthLoading ? 'Đang kết nối...' : 'Kết nối Locket gốc'}
+                </button>
+              </form>
+            ) : (
+              <>
+                <div className="panel">
+                  <div className="row-between">
+                    <div>
+                      <div className="section-label">Đã liên kết Locket gốc</div>
+                      <div style={{ fontWeight: 800, marginTop: 4 }} className="gold-text">
+                        {locketSession.email}
+                      </div>
+                      <div style={{ fontSize: 11, color: '#9a9aa6' }}>
+                        UID: {locketSession.localId}
+                      </div>
+                    </div>
+                    <div className="row">
+                      <button
+                        className="icon-btn"
+                        onClick={() => loadLocketFeed()}
+                        title="Tải lại feed Locket gốc"
+                      >
+                        <RefreshCw size={16} />
+                      </button>
+                      <button
+                        className="icon-btn"
+                        onClick={handleLocketDisconnect}
+                        title="Ngắt kết nối"
+                      >
+                        <Unlink size={16} color="#ff4d4f" />
+                      </button>
+                    </div>
+                  </div>
+                  <div style={{ fontSize: 12.5, color: '#c4c4d0' }}>
+                    Mọi ảnh mày chỉnh trong tab <b>Studio</b> (chọn thư viện, filter, zoom, caption Gold) sẽ tự đẩy thẳng lên Locket gốc khi bật nút đồng bộ.
+                  </div>
+                </div>
+
+                {lkFeedLoading && lkFeed.length === 0 ? (
+                  <div className="panel" style={{ textAlign: 'center', color: '#9a9aa6' }}>
+                    Đang tải ảnh từ Locket gốc...
+                  </div>
+                ) : lkFeed.length === 0 ? (
+                  <div className="panel" style={{ textAlign: 'center', padding: 24 }}>
+                    <div style={{ color: '#9a9aa6', fontSize: 13, marginBottom: 12 }}>
+                      Bấm tải lại để lấy danh sách ảnh mới nhất từ Locket gốc.
+                    </div>
+                    <button className="btn-gold" onClick={() => loadLocketFeed()}>
+                      <RefreshCw size={16} /> Tải Feed Locket gốc
+                    </button>
+                  </div>
+                ) : (
+                  <div>
+                    {lkFeed.map((m) => (
+                      <article key={m.id} className="moment-card">
+                        <div className="moment-meta">
+                          <div style={{ fontSize: 12, color: '#9a9aa6', fontWeight: 600 }}>
+                            {formatRelativeTime(m.createdAt)}
+                          </div>
+                          {(m.videoUrl || m.thumbnailUrl) && (
+                            <a
+                              href={m.videoUrl || m.thumbnailUrl}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="icon-btn"
+                              title="Mở / tải ảnh gốc"
+                            >
+                              <Download size={16} />
+                            </a>
+                          )}
+                        </div>
+                        <div className="squircle-frame">
+                          {m.videoUrl ? (
+                            <video src={m.videoUrl} controls playsInline className="squircle-media" />
+                          ) : (
+                            <img
+                              src={m.thumbnailUrl}
+                              alt={m.caption || 'Locket'}
+                              className="squircle-media"
+                              loading="lazy"
+                            />
+                          )}
+                          {m.caption && (
+                            <div
+                              className="overlay-caption"
+                              style={{
+                                background: 'rgba(18, 18, 22, 0.78)',
+                                color: '#FFFFFF',
+                                border: '1px solid rgba(255,255,255,0.2)',
+                              }}
+                            >
+                              {m.caption}
+                            </div>
+                          )}
+                        </div>
+                      </article>
+                    ))}
+                  </div>
+                )}
+              </>
+            )}
+          </>
+        )}
+
+        {/* === TAB 4: FRIENDS & WIDGET SETUP === */}
         {tab === 'friends' && (
           <>
             <div className="panel">
@@ -1094,21 +1413,28 @@ export default function App() {
           className={`nav-item ${tab === 'studio' ? 'active' : ''}`}
           onClick={() => setTab('studio')}
         >
-          <Camera size={22} />
+          <Camera size={21} />
           <span>Studio</span>
         </button>
         <button
           className={`nav-item ${tab === 'feed' ? 'active' : ''}`}
           onClick={() => setTab('feed')}
         >
-          <Heart size={22} />
-          <span>Feed ({moments.length})</span>
+          <Heart size={21} />
+          <span>Feed</span>
+        </button>
+        <button
+          className={`nav-item ${tab === 'locket' ? 'active' : ''}`}
+          onClick={() => setTab('locket')}
+        >
+          <Link2 size={21} />
+          <span>Locket</span>
         </button>
         <button
           className={`nav-item ${tab === 'friends' ? 'active' : ''}`}
           onClick={() => setTab('friends')}
         >
-          <Users size={22} />
+          <Users size={21} />
           <span>Widget</span>
         </button>
       </nav>
