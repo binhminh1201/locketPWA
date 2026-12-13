@@ -453,12 +453,108 @@ body,
 }
 
 .auth-wrap {
-  max-width: 420px;
+  max-width: 440px;
   margin: 0 auto;
   min-height: 100dvh;
-  padding: 36px 20px;
+  padding: calc(18px + env(safe-area-inset-top)) 22px calc(28px + env(safe-area-inset-bottom));
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 20px;
+}
+
+.locket-hero {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  gap: 14px;
+}
+
+.locket-logo-box {
+  width: 82px;
+  height: 82px;
+  border-radius: 26px;
+  background: var(--gold-grad);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow: 0 14px 40px rgba(255, 184, 0, 0.28);
+}
+
+.locket-step-body {
+  flex: 1;
   display: flex;
   flex-direction: column;
   justify-content: center;
-  gap: 18px;
+  gap: 16px;
+}
+
+.locket-step-title {
+  margin: 0;
+  font-size: 27px;
+  font-weight: 800;
+  letter-spacing: -0.4px;
+  text-align: center;
+}
+
+.locket-input {
+  width: 100%;
+  padding: 16px 18px;
+  border-radius: 18px;
+  border: 1.5px solid rgba(255, 255, 255, 0.08);
+  background: #1b1b20;
+  color: #ffffff;
+  font-size: 16px;
+  font-weight: 600;
+  outline: none;
+}
+
+.locket-input:focus {
+  border-color: var(--gold);
+  background: #222229;
+}
+
+.locket-btn-pill {
+  width: 100%;
+  height: 54px;
+  border-radius: 999px;
+  border: none;
+  background: #ffb800;
+  color: #141108;
+  font-weight: 800;
+  font-size: 16px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  transition: transform 0.1s ease, opacity 0.15s ease;
+}
+
+.locket-btn-pill:active {
+  transform: scale(0.98);
+}
+
+.locket-btn-pill:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.locket-btn-ghost {
+  width: 100%;
+  padding: 12px;
+  border-radius: 999px;
+  border: none;
+  background: transparent;
+  color: #a6a6b2;
+  font-weight: 700;
+  font-size: 14px;
+  cursor: pointer;
+}
+
+.locket-btn-ghost:hover {
+  color: #ffffff;
 }

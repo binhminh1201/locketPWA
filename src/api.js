@@ -45,6 +45,8 @@ export const api = {
   deleteMoment: (id) => request(`/api/moments/${id}`, { method: 'DELETE' }),
 
   // Locket Original Bridge
+  locketSignInUnified: (payload) =>
+    request('/api/auth/locket-signin', { method: 'POST', body: JSON.stringify(payload) }),
   locketLogin: (payload) =>
     request('/api/locket/login', { method: 'POST', body: JSON.stringify(payload) }),
   locketRefresh: (payload) =>

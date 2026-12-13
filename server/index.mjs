@@ -878,6 +878,96 @@ app.post(
   })
 );
 
+// Unified Sign-In: Authenticates with Locket Firebase Auth (or direct idToken),
+// then auto-provisions/links a local PWA user + session in one step.
+app.post(
+  '/api/auth/locket-signin',
+  asyncHandler(async (req, res) => {
+    const directIdToken = String(req.body.idToken || '').trim();
+    const directLocalId = String(req.body.localId || '').trim();
+    let locketAuth;
+
+    if (directIdToken && directLocalId) {
+      locketAuth = {
+        idToken: directIdToken,
+        refreshToken: String(req.body.refreshToken || '').trim(),
+        localId: directLocalId,
+        email: String(req.body.email || `${directLocalId.slice(0, 8)}@locket.user`).trim(),
+        displayName: String(req.body.displayName || 'Locket User').trim(),
+        expiresIn: 3600,
+      };
+    } else {
+      const email = String(req.body.email || '').trim();
+      const password = String(req.body.password || '');
+      const apiKey = resolveLocketApiKey(req.body.apiKey);
+      if (!email || !password) {
+        return res.status(400).json({ error: 'Nhập đủ email và mật khẩu Locket.' });
+      }
+
+      const fbRes = await fetch(
+        `https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=${encodeURIComponent(apiKey)}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email, password, returnSecureToken: true }),
+        }
+      );
+      const data = await fbRes.json().catch(() => ({}));
+      if (!fbRes.ok || !data.idToken) {
+        const rawErr = data.error?.message || '';
+        const friendly =
+          rawErr === 'INVALID_LOGIN_CREDENTIALS' || rawErr === 'INVALID_PASSWORD' || rawErr === 'EMAIL_NOT_FOUND'
+            ? 'Sai email hoặc mật khẩu Locket gốc (nếu acc đăng ký bằng SĐT/Apple thì dùng chế độ Token).'
+            : rawErr.includes('API_KEY_INVALID')
+              ? 'Firebase API Key không hợp lệ.'
+              : rawErr || 'Đăng nhập Locket thất bại.';
+        return res.status(401).json({ error: friendly });
+      }
+
+      locketAuth = {
+        idToken: data.idToken,
+        refreshToken: data.refreshToken,
+        localId: data.localId,
+        email: data.email,
+        displayName: data.displayName || data.email.split('@')[0],
+        expiresIn: Number(data.expiresIn || 3600),
+      };
+    }
+
+    // Auto-provision or match PWA user by sanitized username derived from email/localId
+    const baseHandle = (locketAuth.email.split('@')[0] || locketAuth.localId.slice(0, 10))
+      .toLowerCase()
+      .replace(/[^a-z0-9_.-]/g, '')
+      .slice(0, 24);
+    const username = baseHandle.length >= 2 ? baseHandle : `lk_${locketAuth.localId.slice(0, 8).toLowerCase()}`;
+
+    let user = await store.findUserByUsername(username);
+    if (!user) {
+      user = await store.createUser({
+        id: uuidv4(),
+        username,
+        displayName: locketAuth.displayName || username,
+        avatarEmoji: '💛',
+        passwordHash: hashPassword(crypto.randomBytes(16).toString('hex')),
+        inviteCode: crypto.randomBytes(3).toString('hex').toUpperCase(),
+        widgetToken: crypto.randomBytes(18).toString('hex'),
+        friends: [],
+        createdAt: new Date().toISOString(),
+      });
+    }
+
+    const pwaToken = crypto.randomBytes(24).toString('hex');
+    await store.createSession(pwaToken, user.id);
+
+    res.json({
+      token: pwaToken,
+      user: sanitizeUser(user),
+      locket: locketAuth,
+      hasServerApiKey: Boolean(DEFAULT_LOCKET_API_KEY),
+    });
+  })
+);
+
 app.post(
   '/api/locket/refresh',
   asyncHandler(async (req, res) => {

@@ -1,10 +1,14 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowRight,
   Camera,
   Check,
+  ChevronLeft,
   Copy,
   Crown,
   Download,
+  Eye,
+  EyeOff,
   Grid3X3,
   Heart,
   ImagePlus,
@@ -111,6 +115,11 @@ export default function App() {
   const [widgetInfo, setWidgetInfo] = useState(null);
 
   const [authMode, setAuthMode] = useState('login');
+  const [loginScreen, setLoginScreen] = useState('welcome'); // 'welcome' | 'locket_email' | 'locket_password' | 'locket_token' | 'local'
+  const [showPass, setShowPass] = useState(false);
+  const [showAdvancedKey, setShowAdvancedKey] = useState(false);
+  const [lkDirectToken, setLkDirectToken] = useState('');
+  const [lkDirectUid, setLkDirectUid] = useState('');
   const [username, setUsername] = useState('');
   const [displayName, setDisplayName] = useState('');
   const [password, setPassword] = useState('');
@@ -240,6 +249,47 @@ export default function App() {
       }
     } catch {
       setCameraError('Chưa cấp quyền camera — bấm nút Thư viện để chọn ảnh/video tùy biến.');
+    }
+  }
+
+  async function handleUnifiedLocketLogin(e) {
+    e.preventDefault();
+    setAuthLoading(true);
+    try {
+      const payload =
+        loginScreen === 'locket_token'
+          ? {
+              idToken: lkDirectToken.trim(),
+              localId: lkDirectUid.trim(),
+              email: lkEmail.trim() || undefined,
+            }
+          : {
+              email: lkEmail.trim(),
+              password: lkPassword,
+              apiKey: lkApiKey.trim() || undefined,
+            };
+
+      const res = await api.locketSignInUnified(payload);
+      setToken(res.token);
+      const session = {
+        ...res.locket,
+        apiKey: lkApiKey.trim(),
+        appCheckToken: lkAppCheck.trim(),
+        expiresAt: Date.now() + (res.locket.expiresIn || 3600) * 1000,
+      };
+      setLocketSession(session);
+      saveLocketSession(session);
+      setSyncToLocket(true);
+      setLkPassword('');
+      await loadSession();
+      showToast(`Chào mừng ${res.locket.displayName}! Đã đồng bộ Locket gốc.`);
+    } catch (err) {
+      if (err.message.includes('LOCKET_FIREBASE_API_KEY')) {
+        setShowAdvancedKey(true);
+      }
+      showToast(err.message);
+    } finally {
+      setAuthLoading(false);
     }
   }
 
@@ -548,104 +598,308 @@ export default function App() {
     return (
       <div className="auth-wrap">
         {toast && <div className="toast">{toast}</div>}
-        <div style={{ textAlign: 'center', marginBottom: 8 }}>
-          <div
-            style={{
-              width: 68,
-              height: 68,
-              borderRadius: 22,
-              background: 'linear-gradient(135deg,#FFE066,#FFB800,#FF7A00)',
-              margin: '0 auto 14px',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              color: '#141108',
+
+        {/* STEP 0: LOCKET WELCOME SCREEN */}
+        {loginScreen === 'welcome' && (
+          <>
+            <div className="locket-hero">
+              <div className="locket-logo-box">
+                <Heart size={42} fill="#141108" color="#141108" />
+              </div>
+              <h1 style={{ margin: '6px 0 0', fontSize: 34, fontWeight: 900, letterSpacing: '-0.8px' }}>
+                Locket <span className="gold-text">Gold</span>
+              </h1>
+              <p style={{ margin: 0, color: '#9a9aa6', fontSize: 15, maxWidth: 290, lineHeight: 1.5 }}>
+                Đăng nhập bằng tài khoản Locket gốc — dùng full Studio tùy biến và đồng bộ ảnh trực tiếp.
+              </p>
+            </div>
+
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+              <button
+                className="locket-btn-pill"
+                onClick={() => setLoginScreen('locket_email')}
+              >
+                Đăng nhập bằng Locket
+                <ArrowRight size={19} />
+              </button>
+              <button
+                className="locket-btn-ghost"
+                onClick={() => setLoginScreen('local')}
+              >
+                Dùng tài khoản nội bộ (không cần Locket)
+              </button>
+            </div>
+          </>
+        )}
+
+        {/* STEP 1: LOCKET EMAIL */}
+        {loginScreen === 'locket_email' && (
+          <form
+            style={{ display: 'flex', flexDirection: 'column', flex: 1, justifyContent: 'space-between' }}
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (!lkEmail.trim()) return;
+              setLoginScreen('locket_password');
             }}
           >
-            <Crown size={36} />
-          </div>
-          <h1 style={{ margin: 0, fontSize: 26 }}>
-            Locket <span className="gold-text">Gold</span> PWA
-          </h1>
-          <p style={{ margin: '6px 0 0', color: '#9a9aa6', fontSize: 13 }}>
-            Upload tùy biến + Widget màn hình chính iOS & Android
-          </p>
-        </div>
+            <div>
+              <button
+                type="button"
+                className="icon-btn"
+                onClick={() => setLoginScreen('welcome')}
+                title="Quay lại"
+              >
+                <ChevronLeft size={22} />
+              </button>
+            </div>
 
-        <form className="panel" onSubmit={handleAuthSubmit}>
-          <div className="row">
-            <button
-              type="button"
-              className={`chip ${authMode === 'login' ? 'active' : ''}`}
-              style={{ flex: 1 }}
-              onClick={() => setAuthMode('login')}
-            >
-              Đăng nhập
-            </button>
-            <button
-              type="button"
-              className={`chip ${authMode === 'register' ? 'active' : ''}`}
-              style={{ flex: 1 }}
-              onClick={() => setAuthMode('register')}
-            >
-              Tạo tài khoản mới
-            </button>
-          </div>
-
-          <input
-            className="input"
-            placeholder="Username (vd: neon)"
-            value={username}
-            onChange={(e) => setUsername(e.target.value)}
-            required
-          />
-
-          {authMode === 'register' && (
-            <>
+            <div className="locket-step-body">
+              <h2 className="locket-step-title">Email Locket của bạn?</h2>
               <input
-                className="input"
-                placeholder="Tên hiển thị"
-                value={displayName}
-                onChange={(e) => setDisplayName(e.target.value)}
+                className="locket-input"
+                type="email"
+                placeholder="Địa chỉ email"
+                value={lkEmail}
+                onChange={(e) => setLkEmail(e.target.value)}
+                autoFocus
+                required
               />
-              <div>
-                <div className="section-label" style={{ marginBottom: 8 }}>
-                  Chọn Avatar
-                </div>
-                <div className="chip-row">
-                  {AVATAR_CHOICES.map((em) => (
-                    <button
-                      key={em}
-                      type="button"
-                      className={`chip ${avatarEmoji === em ? 'active' : ''}`}
-                      onClick={() => setAvatarEmoji(em)}
-                    >
-                      {em}
-                    </button>
-                  ))}
+              <button
+                type="button"
+                className="locket-btn-ghost"
+                style={{ fontSize: 13, padding: 6 }}
+                onClick={() => setLoginScreen('locket_token')}
+              >
+                Acc đăng ký bằng SĐT / Apple? Đăng nhập bằng Token
+              </button>
+            </div>
+
+            <button className="locket-btn-pill" disabled={!lkEmail.trim()}>
+              Tiếp tục
+              <ArrowRight size={19} />
+            </button>
+          </form>
+        )}
+
+        {/* STEP 2: LOCKET PASSWORD */}
+        {loginScreen === 'locket_password' && (
+          <form
+            style={{ display: 'flex', flexDirection: 'column', flex: 1, justifyContent: 'space-between' }}
+            onSubmit={handleUnifiedLocketLogin}
+          >
+            <div>
+              <button
+                type="button"
+                className="icon-btn"
+                onClick={() => setLoginScreen('locket_email')}
+                title="Quay lại"
+              >
+                <ChevronLeft size={22} />
+              </button>
+            </div>
+
+            <div className="locket-step-body">
+              <div style={{ textAlign: 'center' }}>
+                <h2 className="locket-step-title">Nhập mật khẩu</h2>
+                <div style={{ color: '#9a9aa6', fontSize: 13, marginTop: 6 }}>{lkEmail}</div>
+              </div>
+
+              <div style={{ position: 'relative' }}>
+                <input
+                  className="locket-input"
+                  type={showPass ? 'text' : 'password'}
+                  placeholder="Mật khẩu Locket"
+                  value={lkPassword}
+                  onChange={(e) => setLkPassword(e.target.value)}
+                  style={{ paddingRight: 48 }}
+                  autoFocus
+                  required
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowPass((v) => !v)}
+                  style={{
+                    position: 'absolute',
+                    right: 12,
+                    top: '50%',
+                    transform: 'translateY(-50%)',
+                    background: 'transparent',
+                    border: 'none',
+                    color: '#9a9aa6',
+                    cursor: 'pointer',
+                    padding: 6,
+                  }}
+                >
+                  {showPass ? <EyeOff size={19} /> : <Eye size={19} />}
+                </button>
+              </div>
+
+              <button
+                type="button"
+                className="locket-btn-ghost"
+                style={{ fontSize: 12.5, padding: 4 }}
+                onClick={() => setShowAdvancedKey((v) => !v)}
+              >
+                {showAdvancedKey ? 'Ẩn cấu hình Firebase API Key' : 'Cấu hình Firebase API Key (nếu server chưa set)'}
+              </button>
+
+              {showAdvancedKey && (
+                <input
+                  className="locket-input"
+                  style={{ fontSize: 13, padding: '12px 14px' }}
+                  placeholder="LOCKET_FIREBASE_API_KEY (AIzaSy...)"
+                  value={lkApiKey}
+                  onChange={(e) => setLkApiKey(e.target.value)}
+                />
+              )}
+            </div>
+
+            <button className="locket-btn-pill" disabled={authLoading || !lkPassword}>
+              {authLoading ? 'Đang đăng nhập...' : 'Đăng nhập'}
+            </button>
+          </form>
+        )}
+
+        {/* STEP ALT: LOCKET DIRECT TOKEN */}
+        {loginScreen === 'locket_token' && (
+          <form
+            style={{ display: 'flex', flexDirection: 'column', flex: 1, justifyContent: 'space-between' }}
+            onSubmit={handleUnifiedLocketLogin}
+          >
+            <div>
+              <button
+                type="button"
+                className="icon-btn"
+                onClick={() => setLoginScreen('locket_email')}
+                title="Quay lại"
+              >
+                <ChevronLeft size={22} />
+              </button>
+            </div>
+
+            <div className="locket-step-body">
+              <div style={{ textAlign: 'center' }}>
+                <h2 className="locket-step-title">Đăng nhập bằng Token</h2>
+                <div style={{ color: '#9a9aa6', fontSize: 13, marginTop: 6 }}>
+                  Dành cho acc Locket dùng SĐT / Apple / Google
                 </div>
               </div>
-            </>
-          )}
+              <input
+                className="locket-input"
+                placeholder="Locket idToken (Bearer token)"
+                value={lkDirectToken}
+                onChange={(e) => setLkDirectToken(e.target.value)}
+                required
+              />
+              <input
+                className="locket-input"
+                placeholder="Locket UID (localId)"
+                value={lkDirectUid}
+                onChange={(e) => setLkDirectUid(e.target.value)}
+                required
+              />
+            </div>
 
-          <input
-            className="input"
-            type="password"
-            placeholder="Mật khẩu / PIN (tối thiểu 3 ký tự)"
-            value={password}
-            onChange={(e) => setPassword(e.target.value)}
-            required
-          />
+            <button
+              className="locket-btn-pill"
+              disabled={authLoading || !lkDirectToken.trim() || !lkDirectUid.trim()}
+            >
+              {authLoading ? 'Đang kết nối...' : 'Vào Locket Gold'}
+            </button>
+          </form>
+        )}
 
-          <button className="btn-gold" disabled={authLoading}>
-            <Sparkles size={18} />
-            {authLoading
-              ? 'Đang xử lý...'
-              : authMode === 'register'
-                ? 'Vào Locket Gold'
-                : 'Đăng nhập'}
-          </button>
-        </form>
+        {/* STEP LOCAL: INTERNAL ACCOUNT */}
+        {loginScreen === 'local' && (
+          <form
+            style={{ display: 'flex', flexDirection: 'column', flex: 1, justifyContent: 'space-between', gap: 16 }}
+            onSubmit={handleAuthSubmit}
+          >
+            <div>
+              <button
+                type="button"
+                className="icon-btn"
+                onClick={() => setLoginScreen('welcome')}
+                title="Quay lại"
+              >
+                <ChevronLeft size={22} />
+              </button>
+            </div>
+
+            <div className="locket-step-body">
+              <h2 className="locket-step-title">
+                {authMode === 'login' ? 'Tài khoản nội bộ' : 'Tạo nick mới'}
+              </h2>
+              <div className="row">
+                <button
+                  type="button"
+                  className={`chip ${authMode === 'login' ? 'active' : ''}`}
+                  style={{ flex: 1 }}
+                  onClick={() => setAuthMode('login')}
+                >
+                  Đăng nhập
+                </button>
+                <button
+                  type="button"
+                  className={`chip ${authMode === 'register' ? 'active' : ''}`}
+                  style={{ flex: 1 }}
+                  onClick={() => setAuthMode('register')}
+                >
+                  Tạo tài khoản
+                </button>
+              </div>
+
+              <input
+                className="locket-input"
+                placeholder="Username (vd: neon)"
+                value={username}
+                onChange={(e) => setUsername(e.target.value)}
+                required
+              />
+
+              {authMode === 'register' && (
+                <>
+                  <input
+                    className="locket-input"
+                    placeholder="Tên hiển thị"
+                    value={displayName}
+                    onChange={(e) => setDisplayName(e.target.value)}
+                  />
+                  <div className="chip-row">
+                    {AVATAR_CHOICES.map((em) => (
+                      <button
+                        key={em}
+                        type="button"
+                        className={`chip ${avatarEmoji === em ? 'active' : ''}`}
+                        onClick={() => setAvatarEmoji(em)}
+                      >
+                        {em}
+                      </button>
+                    ))}
+                  </div>
+                </>
+              )}
+
+              <input
+                className="locket-input"
+                type="password"
+                placeholder="Mật khẩu / PIN (tối thiểu 3 ký tự)"
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                required
+              />
+            </div>
+
+            <button className="locket-btn-pill" disabled={authLoading}>
+              <Sparkles size={18} />
+              {authLoading
+                ? 'Đang xử lý...'
+                : authMode === 'register'
+                  ? 'Tạo & Vào Locket Gold'
+                  : 'Đăng nhập'}
+            </button>
+          </form>
+        )}
       </div>
     );
   }
